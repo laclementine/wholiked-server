@@ -22,7 +22,25 @@ const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 const BOOT = String(Date.now()); // les slots vivent en memoire : un redemarrage les invalide
 const slots = new Array(SLOTS).fill(null); // slot -> { id, author, play }
 let nextSlot = 0;
-const take = (v) => { const s = nextSlot; nextSlot = (nextSlot + 1) % SLOTS; slots[s] = v; return s; };
+// Une meme video garde le meme slot (re-inscription, deux joueurs qui l'ont likee) :
+// l'historique "deja passee" du monde, tenu par numero de slot, la reconnait.
+const slotOf = new Map(); // id TikTok -> slot
+const take = (v) => {
+  const old = slotOf.get(v.id);
+  if (old !== undefined && slots[old] && slots[old].id === v.id) { slots[old] = v; return old; }
+  const s = nextSlot; nextSlot = (nextSlot + 1) % SLOTS;
+  if (slots[s] && slotOf.get(slots[s].id) === s) slotOf.delete(slots[s].id);
+  slots[s] = v; slotOf.set(v.id, s);
+  return s;
+};
+// Videos lues recemment (toutes instances) : evitees pendant 30 min dans les nouveaux tirages.
+const NO_REPEAT_MS = 30 * 60000;
+const playedAt = new Map(); // id TikTok -> date de lecture
+function markPlayed(id) {
+  playedAt.set(id, Date.now());
+  if (playedAt.size > 50000) for (const [k, t] of playedAt) if (Date.now() - t > NO_REPEAT_MS) playedAt.delete(k);
+}
+const recent = (v) => Date.now() - (playedAt.get(v.id) || 0) < NO_REPEAT_MS;
 
 async function fetchPage(path, qs) {
   const svc = new TiktokService();
@@ -53,7 +71,10 @@ async function fetchList(kind, id, secUid) {
   }
   const list = [...hit.list];
   for (let i = list.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [list[i], list[j]] = [list[j], list[i]]; }
-  return list.slice(0, PER_LIST);
+  // d'abord les videos pas vues depuis 30 min ; s'il en manque, les plus anciennement vues
+  const fresh = list.filter((v) => !recent(v));
+  const seen = list.filter(recent).sort((a, b) => playedAt.get(a.id) - playedAt.get(b.id));
+  return fresh.concat(seen).slice(0, PER_LIST);
 }
 
 async function readList(kind, id, secUid) {
@@ -200,6 +221,7 @@ function getVideo(slot, v) {
 async function video(slot, req, res) {
   const v = slots[slot];
   if (!v) { res.writeHead(404); return res.end(); }
+  markPlayed(v.id);
   const b = await getVideo(slot, v);
   if (b) {
     const h = { "content-type": "video/mp4", "accept-ranges": "bytes" };
