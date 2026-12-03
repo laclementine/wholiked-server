@@ -10,7 +10,7 @@ const { TiktokService } = require("@tobyg74/tiktok-api-dl/lib/services/tiktokSer
 const { _getUserLikedParams } = require("@tobyg74/tiktok-api-dl/lib/constants/params");
 
 const PORT = +process.env.PORT || 8787;
-const SLOTS = 512;            // doit egaler le nombre d'URL /v/N pre-cuites dans le monde
+const SLOTS = 4096;            // doit egaler le nombre d'URL /v/N pre-cuites dans le monde
 const PER_LIST = 20;          // videos max par liste et par joueur
 const COOKIE = (process.env.TT_COOKIE || fs.readFileSync(__dirname + "/cookie.txt", "utf8")).trim();
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/107.0.0.0 Safari/537.36 Edg/107.0.1418.35";
