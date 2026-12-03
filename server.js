@@ -79,7 +79,9 @@ async function fetchList(kind, id, secUid) {
   // d'abord les videos pas vues recemment ; s'il en manque, les plus anciennement vues
   const fresh = list.filter((v) => !recent(v));
   const seen = list.filter(recent).sort((a, b) => playedAt.get(a.id) - playedAt.get(b.id));
-  return fresh.concat(seen).slice(0, PER_LIST);
+  const out = fresh.concat(seen).slice(0, PER_LIST);
+  out.total = hit.list.length; // nombre deja charge (affiche dans le menu debug du monde)
+  return out;
 }
 
 // diagnostic visible sur la page d'accueil du serveur (aucune donnee sensible) : pages lues et raison de l'arret
@@ -211,6 +213,7 @@ async function user(pseudo) {
   const out = ["OK", uniqueId, `L:${likes.length ? "OK" : "PRIVATE"}`, `F:${favs.length ? "OK" : "PRIVATE"}`];
   for (const v of likes) out.push(`L|${take(v)}|${v.author}`);
   for (const v of favs) out.push(`F|${take(v)}|${v.author}`);
+  out.push(`N|${likes.total || 0}|${favs.total || 0}`); // totaux charges ; ignore par les anciennes versions du monde
   return out.join("\n") + "\n";
 }
 
