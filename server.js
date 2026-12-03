@@ -12,7 +12,7 @@ const { _getUserLikedParams, _getUserRepostsParams } = require("@tobyg74/tiktok-
 const PORT = +process.env.PORT || 8787;
 const SLOTS = 4096;           // doit egaler le nombre d'URL /v/N pre-cuites dans le monde
 const PER_LIST = 40;          // videos tirees au hasard par liste et par joueur (une partie fait au plus 30 manches)
-const MAX_FETCH = 300;        // videos lues chez TikTok avant le tirage
+const MAX_FETCH = 120;        // videos lues chez TikTok avant le tirage (4 pages, et 8 s max)
 const COOKIE = (process.env.TT_COOKIE || fs.readFileSync(__dirname + "/cookie.txt", "utf8")).trim();
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/107.0.0.0 Safari/537.36 Edg/107.0.1418.35";
 
@@ -37,21 +37,38 @@ async function fetchPage(path, qs) {
 // Jusqu'a MAX_FETCH videos page par page (30 par page), puis PER_LIST tirees au hasard :
 // chaque inscription donne un autre tirage, et pas seulement les plus recentes.
 // Pages bornees : la lib boucle a l'infini quand une liste est privee.
+// Liste lue gardee 30 min : un joueur qui se re-inscrit (Retry, nouvelle partie) repond tout de suite
+// avec un nouveau tirage. Pas plus longtemps : les liens video de TikTok expirent.
+const lists = new Map(); // kind+id -> { t, list }
 async function fetchList(kind, id, secUid) {
+  const key = kind + id;
+  let hit = lists.get(key);
+  if (!hit || Date.now() - hit.t > 30 * 60000) {
+    hit = { t: Date.now(), list: await readList(kind, id, secUid) };
+    if (lists.size > 2000) lists.clear();
+    if (hit.list.length) lists.set(key, hit); // liste vide non gardee : le joueur peut la rendre publique puis Retry
+  }
+  const list = [...hit.list];
+  for (let i = list.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [list[i], list[j]] = [list[j], list[i]]; }
+  return list.slice(0, PER_LIST);
+}
+
+async function readList(kind, id, secUid) {
   const all = new Map(); // id TikTok -> video (dedoublonne)
   let cursor = 0;
-  for (let page = 0; page < MAX_FETCH / 30 + 1 && all.size < MAX_FETCH; page++) {
+  const t0 = Date.now();
+  for (let page = 0; page < MAX_FETCH / 30 + 1 && all.size < MAX_FETCH && Date.now() - t0 < 8000; page++) {
     const qs = kind === "L"
       ? _getUserLikedParams(id, secUid, 30).replace(/cursor=\d+/, "cursor=" + cursor)
       : _getUserRepostsParams(secUid, cursor, 30);
-    const d = await fetchPage(kind === "L" ? "/api/favorite/item_list/" : "/api/repost/item_list/", qs);
+    let d;
+    try { d = await fetchPage(kind === "L" ? "/api/favorite/item_list/" : "/api/repost/item_list/", qs); }
+    catch (e) { if (page === 0) throw e; break; } // refus TikTok : on garde les pages deja lues
     for (const v of d.itemList || []) if (v.video && v.video.playAddr) all.set(v.id, { id: v.id, author: v.author.uniqueId, play: v.video.playAddr });
     if (!d.hasMore || !(d.itemList || []).length || !d.cursor) break;
     cursor = d.cursor;
   }
-  const list = [...all.values()];
-  for (let i = list.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [list[i], list[j]] = [list[j], list[i]]; }
-  return list.slice(0, PER_LIST);
+  return [...all.values()];
 }
 
 // Page profil avec le cookie (sans cookie, TikTok bloque les IP de serveurs cloud comme Render).
@@ -118,7 +135,7 @@ async function user(pseudo) {
   const { id: uid, secUid, uniqueId } = p;
   // Les lignes "F" sont les REPUBLICATIONS : l'API favoris renvoie toujours ceux du compte du cookie (verifie).
   const [likes, favs] = await Promise.all([
-    fetchList("L", uid, secUid).catch(() => []),
+    fetchList("L", uid, secUid), // refus TikTok -> "ERROR" (Reessayer), pas "likes prives"
     fetchList("R", uid, secUid).catch(() => []),
   ]);
   const out = ["OK", uniqueId, `L:${likes.length ? "OK" : "PRIVATE"}`, `F:${favs.length ? "OK" : "PRIVATE"}`];
