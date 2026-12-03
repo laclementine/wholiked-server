@@ -1,5 +1,5 @@
 // WhoLiked VRChat - serveur minimal.
-// GET /u/<pseudo>  -> texte lu par Udon (likes + favoris du pseudo, chaque video recoit un numero de slot)
+// GET /u/<pseudo>  -> texte lu par Udon (likes "L" + republications "F" du pseudo, chaque video recoit un numero de slot)
 // GET /v/<slot>    -> flux mp4 de la video (proxy, Range supporte) pour le lecteur video VRChat
 // Le cookie du compte bot est lu dans cookie.txt (ou la variable TT_COOKIE). Jamais renvoye au client.
 const http = require("http");
@@ -7,11 +7,12 @@ const fs = require("fs");
 const crypto = require("crypto");
 const axios = require("axios");
 const { TiktokService } = require("@tobyg74/tiktok-api-dl/lib/services/tiktokService");
-const { _getUserLikedParams } = require("@tobyg74/tiktok-api-dl/lib/constants/params");
+const { _getUserLikedParams, _getUserRepostsParams } = require("@tobyg74/tiktok-api-dl/lib/constants/params");
 
 const PORT = +process.env.PORT || 8787;
 const SLOTS = 4096;           // doit egaler le nombre d'URL /v/N pre-cuites dans le monde
-const PER_LIST = 20;          // videos max par liste et par joueur
+const PER_LIST = 40;          // videos tirees au hasard par liste et par joueur (une partie fait au plus 30 manches)
+const MAX_FETCH = 300;        // videos lues chez TikTok avant le tirage
 const COOKIE = (process.env.TT_COOKIE || fs.readFileSync(__dirname + "/cookie.txt", "utf8")).trim();
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/107.0.0.0 Safari/537.36 Edg/107.0.1418.35";
 
@@ -20,10 +21,9 @@ const slots = new Array(SLOTS).fill(null); // slot -> { id, author, play }
 let nextSlot = 0;
 const take = (v) => { const s = nextSlot; nextSlot = (nextSlot + 1) % SLOTS; slots[s] = v; return s; };
 
-// Une seule page signee, pas de boucle (la lib boucle a l'infini quand la liste est privee).
-async function fetchList(path, id, secUid) {
+async function fetchPage(path, qs) {
   const svc = new TiktokService();
-  const url = new URL(`https://www.tiktok.com${path}?${_getUserLikedParams(id, secUid, PER_LIST)}`);
+  const url = new URL(`https://www.tiktok.com${path}?${qs}`);
   const sig = svc.generateSignature(url);
   url.searchParams.append("_signature", sig);
   url.searchParams.append("X-Bogus", svc.generateXBogus(url, sig));
@@ -31,9 +31,27 @@ async function fetchList(path, id, secUid) {
     timeout: 15000,
     headers: { "user-agent": UA, cookie: COOKIE, "x-tt-params": svc.generateXTTParams(url.searchParams.toString()) },
   });
-  const items = (data && data.itemList) || [];
-  return items.filter((v) => v.video && v.video.playAddr).slice(0, PER_LIST)
-    .map((v) => ({ id: v.id, author: v.author.uniqueId, play: v.video.playAddr }));
+  return data || {};
+}
+
+// Jusqu'a MAX_FETCH videos page par page (30 par page), puis PER_LIST tirees au hasard :
+// chaque inscription donne un autre tirage, et pas seulement les plus recentes.
+// Pages bornees : la lib boucle a l'infini quand une liste est privee.
+async function fetchList(kind, id, secUid) {
+  const all = new Map(); // id TikTok -> video (dedoublonne)
+  let cursor = 0;
+  for (let page = 0; page < MAX_FETCH / 30 + 1 && all.size < MAX_FETCH; page++) {
+    const qs = kind === "L"
+      ? _getUserLikedParams(id, secUid, 30).replace(/cursor=\d+/, "cursor=" + cursor)
+      : _getUserRepostsParams(secUid, cursor, 30);
+    const d = await fetchPage(kind === "L" ? "/api/favorite/item_list/" : "/api/repost/item_list/", qs);
+    for (const v of d.itemList || []) if (v.video && v.video.playAddr) all.set(v.id, { id: v.id, author: v.author.uniqueId, play: v.video.playAddr });
+    if (!d.hasMore || !(d.itemList || []).length || !d.cursor) break;
+    cursor = d.cursor;
+  }
+  const list = [...all.values()];
+  for (let i = list.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [list[i], list[j]] = [list[j], list[i]]; }
+  return list.slice(0, PER_LIST);
 }
 
 // Page profil avec le cookie (sans cookie, TikTok bloque les IP de serveurs cloud comme Render).
@@ -98,10 +116,11 @@ async function user(pseudo) {
   const p = await profile(pseudo); // une erreur ici -> "ERROR" (Retry), pas "pseudo introuvable"
   if (!p) return "NOTFOUND\n";
   const { id: uid, secUid, uniqueId } = p;
-  const likes = await fetchList("/api/favorite/item_list/", uid, secUid).catch(() => []);
-  // shortcut: l'API favoris renvoie toujours les favoris du compte du cookie, pas ceux du joueur (verifie) ;
-  // favoris desactives tant qu'on n'a pas d'API qui respecte le pseudo demande.
-  const favs = [];
+  // Les lignes "F" sont les REPUBLICATIONS : l'API favoris renvoie toujours ceux du compte du cookie (verifie).
+  const [likes, favs] = await Promise.all([
+    fetchList("L", uid, secUid).catch(() => []),
+    fetchList("R", uid, secUid).catch(() => []),
+  ]);
   const out = ["OK", uniqueId, `L:${likes.length ? "OK" : "PRIVATE"}`, `F:${favs.length ? "OK" : "PRIVATE"}`];
   for (const v of likes) out.push(`L|${take(v)}|${v.author}`);
   for (const v of favs) out.push(`F|${take(v)}|${v.author}`);
