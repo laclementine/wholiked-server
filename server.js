@@ -15,7 +15,7 @@ const { _getUserLikedParams, _getUserRepostsParams } = require("@tobyg74/tiktok-
 const PORT = +process.env.PORT || 8787;
 const SLOTS = 4096;           // doit egaler le nombre d'URL /v/N pre-cuites dans le monde
 const PER_LIST = 40;          // videos tirees au hasard par liste et par joueur (une partie fait au plus 30 manches)
-const MAX_FETCH = 200;        // videos lues chez TikTok avant le tirage (7 pages, et 15 s max)
+const MAX_FETCH = 200;        // videos lues chez TikTok par liste (reponse apres ~12 s, le reste en fond)
 const COOKIE = (process.env.TT_COOKIE || fs.readFileSync(__dirname + "/cookie.txt", "utf8")).trim();
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/107.0.0.0 Safari/537.36 Edg/107.0.1418.35";
 
@@ -57,15 +57,20 @@ async function fetchPage(path, qs) {
 
 // Jusqu'a MAX_FETCH videos page par page (30 par page), puis PER_LIST tirees au hasard :
 // chaque inscription donne un autre tirage, et pas seulement les plus recentes.
-// Pages bornees : la lib boucle a l'infini quand une liste est privee.
-// Liste lue gardee 30 min : un joueur qui se re-inscrit (Retry, nouvelle partie) repond tout de suite
+// Depuis Render, TikTok repond lentement (~10-15 s par page) et les pages se suivent (curseur = date) :
+// on repond au joueur apres FIRST_MS avec ce qu'on a, et la suite se charge en fond dans la meme liste.
+// Le monde redemande un tirage a chaque fin de partie : il pioche alors dans la liste complete.
+// Liste gardee 30 min : un joueur qui se re-inscrit (Retry, nouvelle partie) repond tout de suite
 // avec un nouveau tirage. Pas plus longtemps : les liens video de TikTok expirent.
+const FIRST_MS = +process.env.FIRST_MS || 12000; // le joueur attend au plus ~12 s (+ la page en cours)
+const BG_MAX_MS = 180000;     // chargement en fond : 3 min max
 const lists = new Map(); // kind+id -> { t, list }
 async function fetchList(kind, id, secUid) {
   const key = kind + id;
   let hit = lists.get(key);
   if (!hit || Date.now() - hit.t > 30 * 60000) {
-    hit = { t: Date.now(), list: await readList(kind, id, secUid) };
+    hit = { t: Date.now(), list: [] };
+    await readList(kind, id, secUid, hit); // rend la main apres la 1re salve ; la liste continue de grandir
     if (lists.size > 2000) lists.clear();
     if (hit.list.length) lists.set(key, hit); // liste vide non gardee : le joueur peut la rendre publique puis Retry
   }
@@ -84,29 +89,42 @@ function note(kind, pages, items, raw, why, t0) {
   if (diag.length > 12) diag.shift();
 }
 
-async function readList(kind, id, secUid) {
-  const all = new Map(); // id TikTok -> video (dedoublonne)
-  let cursor = 0, raw = 0, page = 0, why = "max";
+// Remplit hit.list page apres page. La promesse rendue se resout des que FIRST_MS est passe (ou a la fin),
+// et echoue seulement si la toute premiere page est refusee.
+function readList(kind, id, secUid, hit) {
+  const seenIds = new Set();
+  let cursor = 0, raw = 0, page = 0, why = "max", answered = false, ok, ko, firstAt = 0;
+  const ready = new Promise((res, rej) => { ok = res; ko = rej; });
+  const answer = (err) => { if (answered) return; answered = true; firstAt = hit.list.length; err ? ko(err) : ok(); };
   const t0 = Date.now();
-  for (; page < 12 && all.size < MAX_FETCH; page++) { // ~1 video sur 6 n'a pas de lien lisible : il faut plus de 7 pages pour en avoir 200
-    if (Date.now() - t0 >= 15000) { why = "temps"; break; }
-    const qs = kind === "L"
-      ? _getUserLikedParams(id, secUid, 30).replace(/cursor=\d+/, "cursor=" + cursor)
-      : _getUserRepostsParams(secUid, cursor, 30);
-    let d;
-    try { d = await fetchPage(kind === "L" ? "/api/favorite/item_list/" : "/api/repost/item_list/", qs); }
-    catch (e) { why = "refus:" + String(e.message).slice(0, 40); if (page === 0) { note(kind, 0, 0, 0, why, t0); throw e; } break; } // refus TikTok : on garde les pages deja lues
-    raw += (d.itemList || []).length;
-    for (const v of d.itemList || []) if (v.video && v.video.playAddr)
-      all.set(v.id, { id: v.id, author: v.author.uniqueId, play: v.video.playAddr, viaPage: kind === "R" });
-    if (!d.hasMore || !(d.itemList || []).length || !d.cursor) {
-      why = `fin(hasMore=${!!d.hasMore},n=${(d.itemList || []).length},cursor=${d.cursor ? "oui" : "non"},status=${d.statusCode})`;
-      page++; break;
+  const timer = setTimeout(() => { if (hit.list.length) answer(); }, FIRST_MS);
+  (async () => {
+    for (; page < 12 && seenIds.size < MAX_FETCH; page++) { // ~1 video sur 6 n'a pas de lien lisible : il faut plus de 7 pages pour en avoir 200
+      if (Date.now() - t0 >= BG_MAX_MS) { why = "temps"; break; }
+      const qs = kind === "L"
+        ? _getUserLikedParams(id, secUid, 30).replace(/cursor=\d+/, "cursor=" + cursor)
+        : _getUserRepostsParams(secUid, cursor, 30);
+      let d;
+      try { d = await fetchPage(kind === "L" ? "/api/favorite/item_list/" : "/api/repost/item_list/", qs); }
+      catch (e) { why = "refus:" + String(e.message).slice(0, 40); if (page === 0) { clearTimeout(timer); note(kind, 0, 0, 0, why, t0); return answer(e); } break; } // refus TikTok : on garde les pages deja lues
+      raw += (d.itemList || []).length;
+      for (const v of d.itemList || []) if (v.video && v.video.playAddr && !seenIds.has(v.id)) {
+        seenIds.add(v.id);
+        hit.list.push({ id: v.id, author: v.author.uniqueId, play: v.video.playAddr, viaPage: kind === "R" });
+      }
+      if (Date.now() - t0 >= FIRST_MS && hit.list.length) answer();
+      if (!d.hasMore || !(d.itemList || []).length || !d.cursor) {
+        why = `fin(hasMore=${!!d.hasMore},n=${(d.itemList || []).length},status=${d.statusCode})`;
+        page++; break;
+      }
+      cursor = d.cursor;
     }
-    cursor = d.cursor;
-  }
-  note(kind, page, all.size, raw, why, t0);
-  return [...all.values()];
+    clearTimeout(timer);
+    const early = answered ? ` reponse_a=${firstAt}` : "";
+    answer();
+    note(kind, page, hit.list.length, raw, why + early, t0);
+  })().catch((e) => { clearTimeout(timer); answer(e); });
+  return ready;
 }
 
 // Page profil avec le cookie (sans cookie, TikTok bloque les IP de serveurs cloud comme Render).
@@ -277,4 +295,4 @@ const server = http.createServer(async (req, res) => {
   }
 });
 if (require.main === module) server.listen(PORT, () => console.log("WhoLiked server on :" + PORT));
-module.exports = { solveWaf };
+module.exports = { solveWaf, fetchPage, profile };
