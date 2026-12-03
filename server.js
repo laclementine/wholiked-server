@@ -4,6 +4,7 @@
 // Le cookie du compte bot est lu dans cookie.txt (ou la variable TT_COOKIE). Jamais renvoye au client.
 const http = require("http");
 const fs = require("fs");
+const crypto = require("crypto");
 const axios = require("axios");
 const { TiktokService } = require("@tobyg74/tiktok-api-dl/lib/services/tiktokService");
 const { _getUserLikedParams } = require("@tobyg74/tiktok-api-dl/lib/constants/params");
@@ -36,6 +37,31 @@ async function fetchList(path, id, secUid) {
 
 // Page profil avec le cookie (sans cookie, TikTok bloque les IP de serveurs cloud comme Render).
 const PAGE_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+// Pare-feu SlardarWAF : <p id="cs" class="BASE64(JSON)"> contient v.a / v.c (prefixe et empreinte sha256).
+// Il faut trouver i tel que sha256(prefixe + i) = empreinte, puis renvoyer le JSON avec d = base64(i)
+// dans le cookie nomme par <p id="wci" class="...">. Meme methode que yt-dlp pour TikTok.
+let wafCookie = "", wafInfo = "";
+function solveWaf(html) {
+  const attr = (id) => (new RegExp(`<p id="${id}" class="([^"]*)"`).exec(html) || [])[1];
+  const cs = attr("cs"), name = attr("wci") || "_wafchallengeid";
+  if (!cs) { wafInfo = "pas-de-cs"; return null; }
+  let ch;
+  try { ch = JSON.parse(Buffer.from(cs, "base64").toString("utf8")); } catch { wafInfo = "cs-illisible"; return null; }
+  const v = ch.v || {};
+  const A = Buffer.from(String(v.a || ""), "base64"), C = Buffer.from(String(v.c || ""), "base64");
+  for (const [pre, want] of [[A, C], [C, A]]) { // l'ordre a/c n'est pas documente : on essaie les deux
+    for (let i = 0; i <= 1000000; i++) {
+      if (crypto.createHash("sha256").update(Buffer.concat([pre, Buffer.from(String(i))])).digest().equals(want)) {
+        ch.d = Buffer.from(String(i)).toString("base64");
+        wafInfo = "resolu i=" + i;
+        return name + "=" + Buffer.from(JSON.stringify(ch)).toString("base64");
+      }
+    }
+  }
+  wafInfo = "non-resolu cles=" + Object.keys(ch).join("/") + " v=" + Object.keys(v).join("/");
+  return null;
+}
+
 const profiles = new Map(); // pseudo -> { id, secUid, uniqueId } : ne change pas, evite de re-solliciter TikTok
 async function profile(pseudo) {
   const key = pseudo.toLowerCase();
@@ -48,14 +74,14 @@ async function profile(pseudo) {
     const m = /<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/.exec(data);
     return m && JSON.parse(m[1]).__DEFAULT_SCOPE__["webapp.user-detail"];
   };
-  let r = await get(""), d = parse(r.data);
-  // Page anti-robot : on renvoie les cookies temporaires qu'elle pose et on reessaie une fois.
-  const setc = (r.headers["set-cookie"] || []).map((c) => c.split(";")[0]);
-  if (!d && setc.length) { r = await get("; " + setc.join("; ")); d = parse(r.data); }
-  if (!d) { // diagnostic : noms des cookies poses + debut de page, longues valeurs masquees
-    const names = setc.map((c) => c.split("=")[0]).join(",");
-    const body = String(r.data).replace(/[A-Za-z0-9_\-+/=%.]{24,}/g, "#").replace(/\s+/g, " ").slice(0, 600);
-    throw new Error(`profil illisible: http=${r.status} len=${String(r.data).length} setcookie=${names} body=${body}`);
+  let r = await get(wafCookie), d = parse(r.data);
+  if (!d) { // pare-feu TikTok ("Please wait...") : on resout l'enigme puis on reessaie une fois
+    const c = solveWaf(String(r.data));
+    if (c) { wafCookie = "; " + c; r = await get(wafCookie); d = parse(r.data); }
+  }
+  if (!d) { // diagnostic : debut de page, longues valeurs masquees
+    const body = String(r.data).replace(/[A-Za-z0-9_\-+/=%.]{24,}/g, "#").replace(/\s+/g, " ").slice(0, 300);
+    throw new Error(`profil illisible: http=${r.status} len=${String(r.data).length} waf=${wafInfo} body=${body}`);
   }
   if (d.statusCode === 10221 || d.statusCode === 10202 || !d.userInfo) return null; // pseudo inexistant
   const u = d.userInfo.user, p = { id: u.id, secUid: u.secUid, uniqueId: u.uniqueId };
@@ -91,7 +117,7 @@ async function video(slot, req, res) {
   up.data.pipe(res);
 }
 
-http.createServer(async (req, res) => {
+const server = http.createServer(async (req, res) => {
   const [, kind, arg] = decodeURIComponent(req.url.split("?")[0]).split("/");
   console.log(new Date().toISOString(), req.method, kind, arg);
   try {
@@ -108,4 +134,6 @@ http.createServer(async (req, res) => {
     if (!res.headersSent) res.writeHead(200);
     res.end("ERROR\n" + String(e.message).slice(0, 900) + "\n"); // le monde ne lit que la 1re ligne
   }
-}).listen(PORT, () => console.log("WhoLiked server on :" + PORT));
+});
+if (require.main === module) server.listen(PORT, () => console.log("WhoLiked server on :" + PORT));
+module.exports = { solveWaf };
