@@ -5,7 +5,10 @@
 const http = require("http");
 const fs = require("fs");
 const crypto = require("crypto");
+const https = require("https");
 const axios = require("axios");
+// connexions TLS reutilisees vers TikTok : evite une poignee de main par requete
+axios.defaults.httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64 });
 const { TiktokService } = require("@tobyg74/tiktok-api-dl/lib/services/tiktokService");
 const { _getUserLikedParams, _getUserRepostsParams } = require("@tobyg74/tiktok-api-dl/lib/constants/params");
 
@@ -129,6 +132,14 @@ async function profile(pseudo) {
   return p;
 }
 
+// Deux demandes simultanees du meme pseudo (double clic, Retry) partagent le meme travail.
+const inflight = new Map();
+function userOnce(pseudo) {
+  const k = pseudo.toLowerCase();
+  if (!inflight.has(k)) inflight.set(k, user(pseudo).finally(() => inflight.delete(k)));
+  return inflight.get(k);
+}
+
 async function user(pseudo) {
   const p = await profile(pseudo); // une erreur ici -> "ERROR" (Retry), pas "pseudo introuvable"
   if (!p) return "NOTFOUND\n";
@@ -144,9 +155,47 @@ async function user(pseudo) {
   return out.join("\n") + "\n";
 }
 
+// Videos gardees en memoire : les joueurs d'une instance demandent la meme video au meme moment.
+// Un seul telechargement chez TikTok, puis envoi depuis la memoire (Range gere ici). Plus vieilles jetees au-dela de 150 Mo.
+const CACHE_MAX = 150 * 1024 * 1024, VIDEO_MAX = 40 * 1024 * 1024;
+const vcache = new Map(); // slot -> { play, buf: Promise<Buffer|null>, size }
+let vbytes = 0;
+function dropVideo(slot) { const e = vcache.get(slot); if (e) { vbytes -= e.size; vcache.delete(slot); } }
+function getVideo(slot, v) {
+  const e = vcache.get(slot);
+  if (e && e.play === v.play) { vcache.delete(slot); vcache.set(slot, e); return e.buf; } // plus recent en dernier
+  dropVideo(slot); // slot reattribue a une autre video
+  const entry = { play: v.play, size: 0, buf: null };
+  entry.buf = axios.get(v.play, {
+    responseType: "arraybuffer", timeout: 30000, maxContentLength: VIDEO_MAX,
+    headers: { "user-agent": UA, cookie: COOKIE, referer: "https://www.tiktok.com/" },
+  }).then((r) => Buffer.from(r.data)).catch(() => null);
+  vcache.set(slot, entry);
+  entry.buf.then((b) => {
+    if (vcache.get(slot) !== entry) return;
+    if (!b) return dropVideo(slot); // echec : le prochain essai retelechargera
+    entry.size = b.length; vbytes += b.length;
+    for (const k of vcache.keys()) { if (vbytes <= CACHE_MAX) break; if (k !== slot) dropVideo(k); }
+  });
+  return entry.buf;
+}
+
 async function video(slot, req, res) {
   const v = slots[slot];
   if (!v) { res.writeHead(404); return res.end(); }
+  const b = await getVideo(slot, v);
+  if (b) {
+    const h = { "content-type": "video/mp4", "accept-ranges": "bytes" };
+    const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || "");
+    if (!m || (!m[1] && !m[2])) { h["content-length"] = b.length; res.writeHead(200, h); return res.end(b); }
+    let start = m[1] ? +m[1] : Math.max(0, b.length - +m[2]); // "bytes=-N" = N derniers octets
+    let end = m[1] && m[2] ? Math.min(+m[2], b.length - 1) : b.length - 1;
+    if (start >= b.length || start > end) { res.writeHead(416, { "content-range": `bytes */${b.length}` }); return res.end(); }
+    h["content-range"] = `bytes ${start}-${end}/${b.length}`; h["content-length"] = end - start + 1;
+    res.writeHead(206, h);
+    return res.end(b.subarray(start, end + 1));
+  }
+  // trop grosse ou echec du cache : relais direct comme avant
   const up = await axios.get(v.play, {
     responseType: "stream", timeout: 20000, validateStatus: () => true,
     headers: { "user-agent": UA, cookie: COOKIE, referer: "https://www.tiktok.com/", ...(req.headers.range ? { range: req.headers.range } : {}) },
@@ -165,7 +214,7 @@ const server = http.createServer(async (req, res) => {
       const pseudo = arg.replace(/^@/, "").trim();
       if (!/^[\w.]{2,24}$/.test(pseudo)) { res.writeHead(200); return res.end("NOTFOUND\n"); }
       res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
-      return res.end(await user(pseudo));
+      return res.end(await userOnce(pseudo));
     }
     if (kind === "v" && /^\d+$/.test(arg) && +arg < SLOTS) return await video(+arg, req, res);
     res.writeHead(200, { "content-type": "text/plain" }); res.end("WhoLiked server OK\n" + BOOT + "\n"); // BOOT change a chaque redemarrage -> le monde recharge les joueurs
