@@ -15,6 +15,7 @@ const PER_LIST = 20;          // videos max par liste et par joueur
 const COOKIE = (process.env.TT_COOKIE || fs.readFileSync(__dirname + "/cookie.txt", "utf8")).trim();
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/107.0.0.0 Safari/537.36 Edg/107.0.1418.35";
 
+const BOOT = String(Date.now()); // les slots vivent en memoire : un redemarrage les invalide
 const slots = new Array(SLOTS).fill(null); // slot -> { id, author, play }
 let nextSlot = 0;
 const take = (v) => { const s = nextSlot; nextSlot = (nextSlot + 1) % SLOTS; slots[s] = v; return s; };
@@ -97,10 +98,10 @@ async function user(pseudo) {
   const p = await profile(pseudo); // une erreur ici -> "ERROR" (Retry), pas "pseudo introuvable"
   if (!p) return "NOTFOUND\n";
   const { id: uid, secUid, uniqueId } = p;
-  const [likes, favs] = await Promise.all([
-    fetchList("/api/favorite/item_list/", uid, secUid).catch(() => []),
-    fetchList("/api/user/collect/item_list/", uid, secUid).catch(() => []),
-  ]);
+  const likes = await fetchList("/api/favorite/item_list/", uid, secUid).catch(() => []);
+  // shortcut: l'API favoris renvoie toujours les favoris du compte du cookie, pas ceux du joueur (verifie) ;
+  // favoris desactives tant qu'on n'a pas d'API qui respecte le pseudo demande.
+  const favs = [];
   const out = ["OK", uniqueId, `L:${likes.length ? "OK" : "PRIVATE"}`, `F:${favs.length ? "OK" : "PRIVATE"}`];
   for (const v of likes) out.push(`L|${take(v)}|${v.author}`);
   for (const v of favs) out.push(`F|${take(v)}|${v.author}`);
@@ -131,7 +132,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(await user(pseudo));
     }
     if (kind === "v" && /^\d+$/.test(arg) && +arg < SLOTS) return await video(+arg, req, res);
-    res.writeHead(200, { "content-type": "text/plain" }); res.end("WhoLiked server OK\n");
+    res.writeHead(200, { "content-type": "text/plain" }); res.end("WhoLiked server OK\n" + BOOT + "\n"); // BOOT change a chaque redemarrage -> le monde recharge les joueurs
   } catch (e) {
     console.error(e.message);
     if (!res.headersSent) res.writeHead(200);
