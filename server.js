@@ -67,7 +67,8 @@ async function readList(kind, id, secUid) {
     let d;
     try { d = await fetchPage(kind === "L" ? "/api/favorite/item_list/" : "/api/repost/item_list/", qs); }
     catch (e) { if (page === 0) throw e; break; } // refus TikTok : on garde les pages deja lues
-    for (const v of d.itemList || []) if (v.video && v.video.playAddr) all.set(v.id, { id: v.id, author: v.author.uniqueId, play: v.video.playAddr });
+    for (const v of d.itemList || []) if (v.video && v.video.playAddr)
+      all.set(v.id, { id: v.id, author: v.author.uniqueId, play: v.video.playAddr, viaPage: kind === "R" });
     if (!d.hasMore || !(d.itemList || []).length || !d.cursor) break;
     cursor = d.cursor;
   }
@@ -102,16 +103,15 @@ function solveWaf(html) {
 }
 
 const profiles = new Map(); // pseudo -> { id, secUid, uniqueId } : ne change pas, evite de re-solliciter TikTok
-async function profile(pseudo) {
-  const key = pseudo.toLowerCase();
-  if (profiles.has(key)) return profiles.get(key);
-  const get = (extra) => axios.get("https://www.tiktok.com/@" + pseudo, {
+// Page web TikTok (profil ou video) avec gestion du pare-feu : renvoie { d: donnees de la page, setc: cookies poses }.
+async function tiktokPage(path, scope) {
+  const get = (extra) => axios.get("https://www.tiktok.com" + path, {
     timeout: 15000, maxRedirects: 0, validateStatus: () => true,
     headers: { "user-agent": PAGE_UA, cookie: COOKIE + extra, "accept-language": "en-US,en;q=0.9" },
   });
   const parse = (data) => {
     const m = /<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/.exec(data);
-    return m && JSON.parse(m[1]).__DEFAULT_SCOPE__["webapp.user-detail"];
+    return m && JSON.parse(m[1]).__DEFAULT_SCOPE__[scope];
   };
   if (Date.now() < pauseUntil) throw new Error("TikTok limite, pause " + Math.ceil((pauseUntil - Date.now()) / 1000) + "s");
   let r = await get(wafCookie), d = parse(r.data);
@@ -123,8 +123,15 @@ async function profile(pseudo) {
   if (!d && r.status === 403) pauseUntil = Date.now() + 60000; // insister prolonge le blocage (~2-3 min mesures)
   if (!d) { // diagnostic : debut de page, longues valeurs masquees
     const body = String(r.data).replace(/[A-Za-z0-9_\-+/=%.]{24,}/g, "#").replace(/\s+/g, " ").slice(0, 300);
-    throw new Error(`profil illisible: http=${r.status} len=${String(r.data).length} waf=${wafInfo} body=${body}`);
+    throw new Error(`page illisible: http=${r.status} len=${String(r.data).length} waf=${wafInfo} body=${body}`);
   }
+  return { d, setc: (r.headers["set-cookie"] || []).map((c) => c.split(";")[0]) };
+}
+
+async function profile(pseudo) {
+  const key = pseudo.toLowerCase();
+  if (profiles.has(key)) return profiles.get(key);
+  const { d } = await tiktokPage("/@" + pseudo, "webapp.user-detail");
   if (d.statusCode === 10221 || d.statusCode === 10202 || !d.userInfo) return null; // pseudo inexistant
   const u = d.userInfo.user, p = { id: u.id, secUid: u.secUid, uniqueId: u.uniqueId };
   if (profiles.size > 5000) profiles.clear();
@@ -166,10 +173,20 @@ function getVideo(slot, v) {
   if (e && e.play === v.play) { vcache.delete(slot); vcache.set(slot, e); return e.buf; } // plus recent en dernier
   dropVideo(slot); // slot reattribue a une autre video
   const entry = { play: v.play, size: 0, buf: null };
-  entry.buf = axios.get(v.play, {
-    responseType: "arraybuffer", timeout: 30000, maxContentLength: VIDEO_MAX,
-    headers: { "user-agent": UA, cookie: COOKIE, referer: "https://www.tiktok.com/" },
-  }).then((r) => Buffer.from(r.data)).catch(() => null);
+  entry.buf = (async () => {
+    let link = v.play, ck = COOKIE, ua = UA;
+    if (v.viaPage) { // republication : les liens de la liste sont refuses par TikTok (verifie), ceux de la page marchent
+      const { d, setc } = await tiktokPage(`/@${v.author}/video/${v.id}`, "webapp.video-detail");
+      link = d.itemInfo.itemStruct.video.playAddr;
+      ck = COOKIE + (setc.length ? "; " + setc.join("; ") : ""); ua = PAGE_UA;
+    }
+    const r = await axios.get(link, {
+      responseType: "arraybuffer", timeout: 30000, maxContentLength: VIDEO_MAX,
+      headers: { "user-agent": ua, cookie: ck, referer: "https://www.tiktok.com/" },
+    });
+    if (!/video|octet/.test(r.headers["content-type"] || "")) throw new Error("pas une video");
+    return Buffer.from(r.data);
+  })().catch((e) => { console.error("video", slot, e.message.slice(0, 120)); return null; });
   vcache.set(slot, entry);
   entry.buf.then((b) => {
     if (vcache.get(slot) !== entry) return;
