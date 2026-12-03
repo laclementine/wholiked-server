@@ -40,12 +40,16 @@ const profiles = new Map(); // pseudo -> { id, secUid, uniqueId } : ne change pa
 async function profile(pseudo) {
   const key = pseudo.toLowerCase();
   if (profiles.has(key)) return profiles.get(key);
-  const { data } = await axios.get("https://www.tiktok.com/@" + pseudo, {
-    timeout: 15000, headers: { "user-agent": PAGE_UA, cookie: COOKIE, "accept-language": "en-US,en;q=0.9" },
+  const { data, status } = await axios.get("https://www.tiktok.com/@" + pseudo, {
+    timeout: 15000, maxRedirects: 0, validateStatus: () => true,
+    headers: { "user-agent": PAGE_UA, cookie: COOKIE, "accept-language": "en-US,en;q=0.9" },
   });
   const m = /<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/.exec(data);
   const d = m && JSON.parse(m[1]).__DEFAULT_SCOPE__["webapp.user-detail"];
-  if (!d) throw new Error("profil illisible (TikTok bloque ?) len=" + String(data).length);
+  if (!d) { // diagnostic sans donnee sensible : code HTTP, taille, titre de la page
+    const title = (/<title>([^<]{0,80})/.exec(String(data)) || [])[1] || "";
+    throw new Error(`profil illisible: http=${status} len=${String(data).length} title=${title}`);
+  }
   if (d.statusCode === 10221 || d.statusCode === 10202 || !d.userInfo) return null; // pseudo inexistant
   const u = d.userInfo.user, p = { id: u.id, secUid: u.secUid, uniqueId: u.uniqueId };
   if (profiles.size > 5000) profiles.clear();
@@ -95,6 +99,6 @@ http.createServer(async (req, res) => {
   } catch (e) {
     console.error(e.message);
     if (!res.headersSent) res.writeHead(200);
-    res.end("ERROR\n");
+    res.end("ERROR\n" + String(e.message).slice(0, 200) + "\n"); // le monde ne lit que la 1re ligne
   }
 }).listen(PORT, () => console.log("WhoLiked server on :" + PORT));
