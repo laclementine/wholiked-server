@@ -77,22 +77,35 @@ async function fetchList(kind, id, secUid) {
   return fresh.concat(seen).slice(0, PER_LIST);
 }
 
+// diagnostic visible sur la page d'accueil du serveur (aucune donnee sensible) : pages lues et raison de l'arret
+const diag = [];
+function note(kind, pages, items, raw, why, t0) {
+  diag.push(`${new Date().toISOString().slice(11, 19)} ${kind} pages=${pages} videos=${items} brut=${raw} ${Date.now() - t0}ms arret=${why}`);
+  if (diag.length > 12) diag.shift();
+}
+
 async function readList(kind, id, secUid) {
   const all = new Map(); // id TikTok -> video (dedoublonne)
-  let cursor = 0;
+  let cursor = 0, raw = 0, page = 0, why = "max";
   const t0 = Date.now();
-  for (let page = 0; page < MAX_FETCH / 30 + 1 && all.size < MAX_FETCH && Date.now() - t0 < 15000; page++) {
+  for (; page < 12 && all.size < MAX_FETCH; page++) { // ~1 video sur 6 n'a pas de lien lisible : il faut plus de 7 pages pour en avoir 200
+    if (Date.now() - t0 >= 15000) { why = "temps"; break; }
     const qs = kind === "L"
       ? _getUserLikedParams(id, secUid, 30).replace(/cursor=\d+/, "cursor=" + cursor)
       : _getUserRepostsParams(secUid, cursor, 30);
     let d;
     try { d = await fetchPage(kind === "L" ? "/api/favorite/item_list/" : "/api/repost/item_list/", qs); }
-    catch (e) { if (page === 0) throw e; break; } // refus TikTok : on garde les pages deja lues
+    catch (e) { why = "refus:" + String(e.message).slice(0, 40); if (page === 0) { note(kind, 0, 0, 0, why, t0); throw e; } break; } // refus TikTok : on garde les pages deja lues
+    raw += (d.itemList || []).length;
     for (const v of d.itemList || []) if (v.video && v.video.playAddr)
       all.set(v.id, { id: v.id, author: v.author.uniqueId, play: v.video.playAddr, viaPage: kind === "R" });
-    if (!d.hasMore || !(d.itemList || []).length || !d.cursor) break;
+    if (!d.hasMore || !(d.itemList || []).length || !d.cursor) {
+      why = `fin(hasMore=${!!d.hasMore},n=${(d.itemList || []).length},cursor=${d.cursor ? "oui" : "non"},status=${d.statusCode})`;
+      page++; break;
+    }
     cursor = d.cursor;
   }
+  note(kind, page, all.size, raw, why, t0);
   return [...all.values()];
 }
 
@@ -256,7 +269,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(await userOnce(pseudo));
     }
     if (kind === "v" && /^\d+$/.test(arg) && +arg < SLOTS) return await video(+arg, req, res);
-    res.writeHead(200, { "content-type": "text/plain" }); res.end("WhoLiked server OK\n" + BOOT + "\n"); // BOOT change a chaque redemarrage -> le monde recharge les joueurs
+    res.writeHead(200, { "content-type": "text/plain" }); res.end("WhoLiked server OK\n" + BOOT + "\n" + diag.join("\n") + "\n"); // BOOT change a chaque redemarrage -> le monde recharge les joueurs
   } catch (e) {
     console.error(e.message);
     if (!res.headersSent) res.writeHead(200);
