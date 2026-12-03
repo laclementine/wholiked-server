@@ -5,12 +5,11 @@
 const http = require("http");
 const fs = require("fs");
 const axios = require("axios");
-const T = require("@tobyg74/tiktok-api-dl");
 const { TiktokService } = require("@tobyg74/tiktok-api-dl/lib/services/tiktokService");
 const { _getUserLikedParams } = require("@tobyg74/tiktok-api-dl/lib/constants/params");
 
 const PORT = +process.env.PORT || 8787;
-const SLOTS = 4096;            // doit egaler le nombre d'URL /v/N pre-cuites dans le monde
+const SLOTS = 4096;           // doit egaler le nombre d'URL /v/N pre-cuites dans le monde
 const PER_LIST = 20;          // videos max par liste et par joueur
 const COOKIE = (process.env.TT_COOKIE || fs.readFileSync(__dirname + "/cookie.txt", "utf8")).trim();
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/107.0.0.0 Safari/537.36 Edg/107.0.1418.35";
@@ -35,11 +34,29 @@ async function fetchList(path, id, secUid) {
     .map((v) => ({ id: v.id, author: v.author.uniqueId, play: v.video.playAddr }));
 }
 
+// Page profil avec le cookie (sans cookie, TikTok bloque les IP de serveurs cloud comme Render).
+const PAGE_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const profiles = new Map(); // pseudo -> { id, secUid, uniqueId } : ne change pas, evite de re-solliciter TikTok
+async function profile(pseudo) {
+  const key = pseudo.toLowerCase();
+  if (profiles.has(key)) return profiles.get(key);
+  const { data } = await axios.get("https://www.tiktok.com/@" + pseudo, {
+    timeout: 15000, headers: { "user-agent": PAGE_UA, cookie: COOKIE, "accept-language": "en-US,en;q=0.9" },
+  });
+  const m = /<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/.exec(data);
+  const d = m && JSON.parse(m[1]).__DEFAULT_SCOPE__["webapp.user-detail"];
+  if (!d) throw new Error("profil illisible (TikTok bloque ?) len=" + String(data).length);
+  if (d.statusCode === 10221 || d.statusCode === 10202 || !d.userInfo) return null; // pseudo inexistant
+  const u = d.userInfo.user, p = { id: u.id, secUid: u.secUid, uniqueId: u.uniqueId };
+  if (profiles.size > 5000) profiles.clear();
+  profiles.set(key, p);
+  return p;
+}
+
 async function user(pseudo) {
-  const p = await T.StalkUser(pseudo).catch(() => null);
-  if (!p || p.status !== "success" || !p.result || !p.result.user) return "NOTFOUND\n";
-  const { uid, secUid } = p.result.user;
-  const uniqueId = p.result.user.uniqueId || p.result.user.username || pseudo;
+  const p = await profile(pseudo); // une erreur ici -> "ERROR" (Retry), pas "pseudo introuvable"
+  if (!p) return "NOTFOUND\n";
+  const { id: uid, secUid, uniqueId } = p;
   const [likes, favs] = await Promise.all([
     fetchList("/api/favorite/item_list/", uid, secUid).catch(() => []),
     fetchList("/api/user/collect/item_list/", uid, secUid).catch(() => []),
