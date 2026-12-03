@@ -15,7 +15,7 @@ const { _getUserLikedParams, _getUserRepostsParams } = require("@tobyg74/tiktok-
 const PORT = +process.env.PORT || 8787;
 const SLOTS = 4096;           // doit egaler le nombre d'URL /v/N pre-cuites dans le monde
 const PER_LIST = 40;          // videos tirees au hasard par liste et par joueur (une partie fait au plus 30 manches)
-const MAX_FETCH = 120;        // videos lues chez TikTok avant le tirage (4 pages, et 8 s max)
+const MAX_FETCH = 200;        // videos lues chez TikTok avant le tirage (7 pages, et 15 s max)
 const COOKIE = (process.env.TT_COOKIE || fs.readFileSync(__dirname + "/cookie.txt", "utf8")).trim();
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/107.0.0.0 Safari/537.36 Edg/107.0.1418.35";
 
@@ -33,8 +33,8 @@ const take = (v) => {
   slots[s] = v; slotOf.set(v.id, s);
   return s;
 };
-// Videos lues recemment (toutes instances) : evitees pendant 30 min dans les nouveaux tirages.
-const NO_REPEAT_MS = 30 * 60000;
+// Videos lues recemment (toutes instances) : evitees pendant NO_REPEAT_MS dans les nouveaux tirages.
+const NO_REPEAT_MS = 12 * 3600000; // 12 h : sur 200 videos par joueur, on fait le tour avant de revoir les memes
 const playedAt = new Map(); // id TikTok -> date de lecture
 function markPlayed(id) {
   playedAt.set(id, Date.now());
@@ -71,7 +71,7 @@ async function fetchList(kind, id, secUid) {
   }
   const list = [...hit.list];
   for (let i = list.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [list[i], list[j]] = [list[j], list[i]]; }
-  // d'abord les videos pas vues depuis 30 min ; s'il en manque, les plus anciennement vues
+  // d'abord les videos pas vues recemment ; s'il en manque, les plus anciennement vues
   const fresh = list.filter((v) => !recent(v));
   const seen = list.filter(recent).sort((a, b) => playedAt.get(a.id) - playedAt.get(b.id));
   return fresh.concat(seen).slice(0, PER_LIST);
@@ -81,7 +81,7 @@ async function readList(kind, id, secUid) {
   const all = new Map(); // id TikTok -> video (dedoublonne)
   let cursor = 0;
   const t0 = Date.now();
-  for (let page = 0; page < MAX_FETCH / 30 + 1 && all.size < MAX_FETCH && Date.now() - t0 < 8000; page++) {
+  for (let page = 0; page < MAX_FETCH / 30 + 1 && all.size < MAX_FETCH && Date.now() - t0 < 15000; page++) {
     const qs = kind === "L"
       ? _getUserLikedParams(id, secUid, 30).replace(/cursor=\d+/, "cursor=" + cursor)
       : _getUserRepostsParams(secUid, cursor, 30);
