@@ -40,7 +40,7 @@ const PAGE_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (K
 // Pare-feu SlardarWAF : <p id="cs" class="BASE64(JSON)"> contient v.a / v.c (prefixe et empreinte sha256).
 // Il faut trouver i tel que sha256(prefixe + i) = empreinte, puis renvoyer le JSON avec d = base64(i)
 // dans le cookie nomme par <p id="wci" class="...">. Meme methode que yt-dlp pour TikTok.
-let wafCookie = "", wafInfo = "";
+let wafCookie = "", wafInfo = "", pauseUntil = 0;
 function solveWaf(html) {
   const attr = (id) => (new RegExp(`<p id="${id}" class="([^"]*)"`).exec(html) || [])[1];
   const cs = attr("cs"), name = attr("wci") || "_wafchallengeid";
@@ -74,11 +74,14 @@ async function profile(pseudo) {
     const m = /<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/.exec(data);
     return m && JSON.parse(m[1]).__DEFAULT_SCOPE__["webapp.user-detail"];
   };
+  if (Date.now() < pauseUntil) throw new Error("TikTok limite, pause " + Math.ceil((pauseUntil - Date.now()) / 1000) + "s");
   let r = await get(wafCookie), d = parse(r.data);
+  if (!d && r.status === 403 && wafCookie) { wafCookie = ""; r = await get(""); d = parse(r.data); } // cookie de passage use
   if (!d) { // pare-feu TikTok ("Please wait...") : on resout l'enigme puis on reessaie une fois
     const c = solveWaf(String(r.data));
     if (c) { wafCookie = "; " + c; r = await get(wafCookie); d = parse(r.data); }
   }
+  if (!d && r.status === 403) pauseUntil = Date.now() + 60000; // insister prolonge le blocage (~2-3 min mesures)
   if (!d) { // diagnostic : debut de page, longues valeurs masquees
     const body = String(r.data).replace(/[A-Za-z0-9_\-+/=%.]{24,}/g, "#").replace(/\s+/g, " ").slice(0, 300);
     throw new Error(`profil illisible: http=${r.status} len=${String(r.data).length} waf=${wafInfo} body=${body}`);
