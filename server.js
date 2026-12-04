@@ -19,7 +19,9 @@ const MAX_FETCH = 200;        // videos lues chez TikTok par liste (reponse apre
 const COOKIE = (process.env.TT_COOKIE || fs.readFileSync(__dirname + "/cookie.txt", "utf8")).trim();
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/107.0.0.0 Safari/537.36 Edg/107.0.1418.35";
 
-const BOOT = String(Date.now()); // les slots vivent en memoire : un redemarrage les invalide
+let BOOT = String(Date.now()); // les slots vivent en memoire : un redemarrage les invalide (sauf passage de relais)
+// Version affichee au monde (ligne 3 de la page d'accueil) : le monde previent les joueurs quand elle change.
+const VER = (process.env.RENDER_GIT_COMMIT || "local").slice(0, 12);
 const slots = new Array(SLOTS).fill(null); // slot -> { id, author, play }
 let nextSlot = 0;
 // Une meme video garde le meme slot (re-inscription, deux joueurs qui l'ont likee) :
@@ -84,6 +86,19 @@ async function fetchList(kind, id, secUid) {
   return out;
 }
 
+// Plafond de qualite : 1080p, 60 i/s, 6 Mb/s (largement assez pour un ecran VRChat).
+// TikTok sert d'habitude du H.264 540-720p a ~1 Mb/s ; certaines videos "original" montent a 15-24 Mb/s (40 Mo et plus).
+// Au-dessus du plafond : version H.264 plus legere si TikTok en propose une, sinon la video reste telle quelle.
+const CAP_BPS = 6e6;
+function pick(vi) {
+  const ok = (w, h, fps, br) => Math.min(w || 0, h || 0) <= 1080 && !(fps > 60) && !(br > CAP_BPS);
+  if (ok(vi.width, vi.height, 0, vi.bitrate)) return { play: vi.playAddr };
+  const alt = (vi.bitrateInfo || [])
+    .filter((b) => b.CodecType === "h264" && b.PlayAddr && (b.PlayAddr.UrlList || []).length && ok(b.PlayAddr.Width, b.PlayAddr.Height, b.BitrateFPS, b.Bitrate))
+    .sort((a, b) => b.Bitrate - a.Bitrate)[0];
+  return { play: alt ? alt.PlayAddr.UrlList[0] : vi.playAddr };
+}
+
 // diagnostic visible sur la page d'accueil du serveur (aucune donnee sensible) : pages lues et raison de l'arret
 const diag = [];
 function note(kind, pages, items, raw, why, t0) {
@@ -112,7 +127,7 @@ function readList(kind, id, secUid, hit) {
       raw += (d.itemList || []).length;
       for (const v of d.itemList || []) if (v.video && v.video.playAddr && !seenIds.has(v.id)) {
         seenIds.add(v.id);
-        hit.list.push({ id: v.id, author: v.author.uniqueId, play: v.video.playAddr, viaPage: kind === "R" });
+        hit.list.push({ id: v.id, author: v.author.uniqueId, ...pick(v.video), viaPage: kind === "R" });
       }
       if (Date.now() - t0 >= FIRST_MS && hit.list.length) answer();
       if (!d.hasMore || !(d.itemList || []).length || !d.cursor) {
@@ -233,7 +248,7 @@ function getVideo(slot, v) {
     let link = v.play, ck = COOKIE, ua = UA;
     if (v.viaPage) { // republication : les liens de la liste sont refuses par TikTok (verifie), ceux de la page marchent
       const { d, setc } = await tiktokPage(`/@${v.author}/video/${v.id}`, "webapp.video-detail");
-      link = d.itemInfo.itemStruct.video.playAddr;
+      link = pick(d.itemInfo.itemStruct.video).play;
       ck = COOKIE + (setc.length ? "; " + setc.join("; ") : ""); ua = PAGE_UA;
     }
     const r = await axios.get(link, {
@@ -291,14 +306,46 @@ const server = http.createServer(async (req, res) => {
       return res.end(await userOnce(pseudo));
     }
     if (kind === "v" && /^\d+$/.test(arg) && +arg < SLOTS) return await video(+arg, req, res);
-    res.writeHead(200, { "content-type": "text/plain" }); res.end("WhoLiked server OK\n" + BOOT + "\n" + diag.join("\n") + "\n"); // BOOT change a chaque redemarrage -> le monde recharge les joueurs
+    if (kind === "state") return sendState(req, res);
+    res.writeHead(200, { "content-type": "text/plain" }); res.end("WhoLiked server OK\n" + BOOT + "\nVER:" + VER + "\n" + diag.join("\n") + "\n"); // BOOT change a chaque redemarrage -> le monde recharge les joueurs
   } catch (e) {
     console.error(e.message);
     if (!res.headersSent) res.writeHead(200);
     res.end("ERROR\n" + String(e.message).slice(0, 900) + "\n"); // le monde ne lit que la 1re ligne
   }
 });
-if (require.main === module) server.listen(PORT, () => console.log("WhoLiked server on :" + PORT));
+// Passage de relais lors d'une mise a jour : pendant un deploiement, Render demarre le nouveau serveur
+// alors que l'ancien repond encore a l'adresse publique. Le nouveau lui demande son etat (numeros de videos,
+// historique "deja vues", listes chargees) : les parties en cours continuent sans coupure.
+// Cle derivee du cookie (meme valeur sur les deux serveurs, jamais affichee) : personne d'autre ne lit /state.
+const STATE_KEY = crypto.createHash("sha256").update("wholiked-relais:" + COOKIE).digest("hex").slice(0, 32);
+function sendState(req, res) {
+  const k = Buffer.from(new URL(req.url, "http://x").searchParams.get("k") || "");
+  const want = Buffer.from(STATE_KEY);
+  if (k.length !== want.length || !crypto.timingSafeEqual(k, want)) { res.writeHead(404); return res.end(); }
+  const fresh = [...lists].filter(([, h]) => Date.now() - h.t < 30 * 60000);
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({ boot: BOOT, nextSlot, slots, playedAt: [...playedAt], lists: fresh }));
+}
+async function inherit(base) {
+  try {
+    const { status, data: s } = await axios.get(base + "/state?k=" + STATE_KEY, { timeout: 20000, validateStatus: () => true });
+    if (status !== 200 || !s || !Array.isArray(s.slots) || s.slots.length !== SLOTS) return "aucun etat (http " + status + ")";
+    s.slots.forEach((v, i) => { slots[i] = v; if (v) slotOf.set(v.id, i); });
+    nextSlot = s.nextSlot | 0;
+    for (const [id, t] of s.playedAt || []) playedAt.set(id, t);
+    for (const [k, h] of s.lists || []) lists.set(k, h);
+    BOOT = String(s.boot); // meme BOOT : le monde ne recharge pas les joueurs
+    return `etat repris : ${s.slots.filter(Boolean).length} videos, ${lists.size} listes`;
+  } catch (e) { return "pas de relais : " + String(e.message).slice(0, 60); }
+}
+if (require.main === module) {
+  const base = process.env.INHERIT_FROM || process.env.RENDER_EXTERNAL_URL;
+  (base ? inherit(base) : Promise.resolve("premier demarrage")).then((msg) => {
+    diag.push(new Date().toISOString().slice(11, 19) + " demarrage v" + VER + " : " + msg);
+    server.listen(PORT, () => console.log("WhoLiked server on :" + PORT + " (" + msg + ")"));
+  });
+}
 // Render gratuit s'endort apres 15 min sans visite (~50 s de reveil pour le premier joueur).
 // KEEP_AWAKE=1 dans Render : le serveur se visite lui-meme toutes les 10 min (RENDER_EXTERNAL_URL est fourni par Render).
 if (require.main === module && process.env.KEEP_AWAKE === "1" && process.env.RENDER_EXTERNAL_URL)
