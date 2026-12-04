@@ -236,15 +236,20 @@ async function user(pseudo) {
 // Un seul telechargement chez TikTok, puis envoi depuis la memoire (Range gere ici). Plus vieilles jetees au-dela de 150 Mo.
 // 64 Mo : les videos de plusieurs minutes depassent 40 Mo (mesure : 44 Mo) et etaient relayees a chaque requete.
 const CACHE_MAX = 150 * 1024 * 1024, VIDEO_MAX = 64 * 1024 * 1024;
-const vcache = new Map(); // slot -> { play, buf: Promise<Buffer|null>, size }
+// Envoi progressif : le lecteur recoit les premiers octets des qu'ils arrivent de TikTok (avant : il attendait le
+// telechargement complet, 5 a 15 s de plus sur la 1re video). Le fichier complet reste en memoire pour les autres joueurs.
+const vcache = new Map(); // slot -> entree (voir getVideo)
 let vbytes = 0;
 function dropVideo(slot) { const e = vcache.get(slot); if (e) { vbytes -= e.size; vcache.delete(slot); } }
 function getVideo(slot, v) {
   const e = vcache.get(slot);
-  if (e && e.play === v.play) { vcache.delete(slot); vcache.set(slot, e); return e.buf; } // plus recent en dernier
-  dropVideo(slot); // slot reattribue a une autre video
-  const entry = { play: v.play, size: 0, buf: null };
-  entry.buf = (async () => {
+  if (e && e.play === v.play && !e.failed) { vcache.delete(slot); vcache.set(slot, e); return e; } // plus recent en dernier
+  dropVideo(slot); // slot reattribue a une autre video, ou echec precedent
+  // buf : memoire de la taille annoncee ; got : octets deja recus ; wake() reveille les envois en attente
+  const entry = { play: v.play, size: 0, buf: null, got: 0, done: false, failed: false, waiters: [] };
+  entry.wake = () => { const w = entry.waiters; entry.waiters = []; w.forEach((f) => f()); };
+  entry.more = () => new Promise((r) => entry.waiters.push(r));
+  entry.ready = (async () => { // resolu quand la taille est connue (ou echec)
     let link = v.play, ck = COOKIE, ua = UA;
     if (v.viaPage) { // republication : les liens de la liste sont refuses par TikTok (verifie), ceux de la page marchent
       const { d, setc } = await tiktokPage(`/@${v.author}/video/${v.id}`, "webapp.video-detail");
@@ -252,37 +257,76 @@ function getVideo(slot, v) {
       ck = COOKIE + (setc.length ? "; " + setc.join("; ") : ""); ua = PAGE_UA;
     }
     const r = await axios.get(link, {
-      responseType: "arraybuffer", timeout: 30000, maxContentLength: VIDEO_MAX,
+      responseType: "stream", timeout: 30000, validateStatus: () => true,
       headers: { "user-agent": ua, cookie: ck, referer: "https://www.tiktok.com/" },
     });
-    if (!/video|octet/.test(r.headers["content-type"] || "")) throw new Error("pas une video");
-    return Buffer.from(r.data);
-  })().catch((e) => { console.error("video", slot, e.message.slice(0, 120)); return null; });
-  vcache.set(slot, entry);
-  entry.buf.then((b) => {
-    if (vcache.get(slot) !== entry) return;
-    if (!b) return dropVideo(slot); // echec : le prochain essai retelechargera
-    entry.size = b.length; vbytes += b.length;
+    const total = +r.headers["content-length"] || 0;
+    if (r.status !== 200 || !/video|octet/.test(r.headers["content-type"] || "") || !total || total > VIDEO_MAX) {
+      r.data.destroy(); throw new Error(`pas servable (${r.status}, ${total} o)`);
+    }
+    entry.buf = Buffer.allocUnsafe(total); entry.size = total; vbytes += total;
     for (const k of vcache.keys()) { if (vbytes <= CACHE_MAX) break; if (k !== slot) dropVideo(k); }
-  });
-  return entry.buf;
+    r.data.on("data", (c) => { const n = Math.min(c.length, total - entry.got); c.copy(entry.buf, entry.got, 0, n); entry.got += n; entry.wake(); });
+    r.data.on("end", () => { entry.done = entry.got === total; if (!entry.done) fail("coupee a " + entry.got); entry.wake(); });
+    r.data.on("error", (err) => fail(err.message));
+    return true;
+  })().catch((err) => { fail(err.message); return false; });
+  function fail(msg) {
+    if (entry.failed) return;
+    console.error("video", slot, String(msg).slice(0, 120));
+    entry.failed = true; if (vcache.get(slot) === entry) dropVideo(slot); // le prochain essai retelechargera
+    entry.wake();
+  }
+  vcache.set(slot, entry);
+  return entry;
+}
+
+// envoie buf[start..end] au fur et a mesure de l'arrivee ; false si le telechargement a echoue en route
+async function sendRange(entry, res, start, end) {
+  let pos = start, closed = false;
+  res.on("close", () => { closed = true; entry.wake(); });
+  while (pos <= end && !closed) {
+    const upto = Math.min(entry.got, end + 1);
+    if (upto > pos) { const ok = res.write(entry.buf.subarray(pos, upto)); pos = upto; if (!ok) await new Promise((r) => { const f = () => { res.off("drain", f); res.off("close", f); r(); }; res.on("drain", f); res.on("close", f); }); continue; }
+    if (entry.failed) return false;
+    await entry.more();
+  }
+  res.end();
+  return true;
+}
+
+// video de rechauffe (1 s, noire, silencieuse, 2,7 Ko) : le monde la lit dans le lobby pour que le lecteur VRChat
+// et son resolveur de liens soient deja prets a la 1re partie (sinon les 2 premieres videos trainaient)
+const WARM = Buffer.from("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", "base64");
+function sendWarm(req, res) {
+  const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || ""), n = WARM.length;
+  const h = { "content-type": "video/mp4", "accept-ranges": "bytes", "cache-control": "no-store" };
+  if (!m || (!m[1] && !m[2])) { h["content-length"] = n; res.writeHead(200, h); return res.end(WARM); }
+  const start = m[1] ? +m[1] : Math.max(0, n - +m[2]), end = m[1] && m[2] ? Math.min(+m[2], n - 1) : n - 1;
+  if (start >= n || start > end) { res.writeHead(416, { "content-range": `bytes */${n}` }); return res.end(); }
+  h["content-range"] = `bytes ${start}-${end}/${n}`; h["content-length"] = end - start + 1; res.writeHead(206, h);
+  res.end(WARM.subarray(start, end + 1));
 }
 
 async function video(slot, req, res) {
   const v = slots[slot];
   if (!v) { res.writeHead(404); return res.end(); }
   markPlayed(v.id);
-  const b = await getVideo(slot, v);
-  if (b) {
+  const entry = getVideo(slot, v);
+  if (await entry.ready) {
+    const size = entry.size;
     const h = { "content-type": "video/mp4", "accept-ranges": "bytes" };
     const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || "");
-    if (!m || (!m[1] && !m[2])) { h["content-length"] = b.length; res.writeHead(200, h); return res.end(b); }
-    let start = m[1] ? +m[1] : Math.max(0, b.length - +m[2]); // "bytes=-N" = N derniers octets
-    let end = m[1] && m[2] ? Math.min(+m[2], b.length - 1) : b.length - 1;
-    if (start >= b.length || start > end) { res.writeHead(416, { "content-range": `bytes */${b.length}` }); return res.end(); }
-    h["content-range"] = `bytes ${start}-${end}/${b.length}`; h["content-length"] = end - start + 1;
-    res.writeHead(206, h);
-    return res.end(b.subarray(start, end + 1));
+    let start = 0, end = size - 1;
+    if (m && (m[1] || m[2])) {
+      start = m[1] ? +m[1] : Math.max(0, size - +m[2]); // "bytes=-N" = N derniers octets
+      end = m[1] && m[2] ? Math.min(+m[2], size - 1) : size - 1;
+      if (start >= size || start > end) { res.writeHead(416, { "content-range": `bytes */${size}` }); return res.end(); }
+      h["content-range"] = `bytes ${start}-${end}/${size}`;
+      h["content-length"] = end - start + 1; res.writeHead(206, h);
+    } else { h["content-length"] = size; res.writeHead(200, h); }
+    if (!(await sendRange(entry, res, start, end))) res.destroy(); // coupure TikTok en route : le lecteur reessaiera
+    return;
   }
   // trop grosse ou echec du cache : relais direct comme avant
   const up = await axios.get(v.play, {
@@ -310,7 +354,7 @@ const server = http.createServer(async (req, res) => {
   const [, kind, arg] = path.split("/");
   console.log(new Date().toISOString(), req.method, kind, arg);
   try {
-    const asked = kind === "v" || kind === "state" || !kind ? null : pseudoOf(path);
+    const asked = kind === "v" || kind === "state" || kind === "warm" || !kind ? null : pseudoOf(path);
     if (kind === "u" || asked) {
       const pseudo = asked || "";
       if (!/^[\w.]{2,24}$/.test(pseudo)) { res.writeHead(200); return res.end("NOTFOUND\n"); }
@@ -319,6 +363,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (kind === "v" && /^\d+$/.test(arg) && +arg < SLOTS) return await video(+arg, req, res);
     if (kind === "state") return sendState(req, res);
+    if (kind === "warm") return sendWarm(req, res);
     res.writeHead(200, { "content-type": "text/plain" }); res.end("WhoLiked server OK\n" + BOOT + "\nVER:" + VER + "\n" + diag.join("\n") + "\n"); // BOOT change a chaque redemarrage -> le monde recharge les joueurs
   } catch (e) {
     console.error(e.message);
