@@ -295,12 +295,24 @@ async function video(slot, req, res) {
   up.data.pipe(res);
 }
 
+// pseudo demande, meme si le joueur a abime le lien dans VRChat : /u/x, /x, /u//x, /u/@x, /u/x/ -> "x" ; sinon null
+function pseudoOf(path) {
+  const segs = path.split("/").map((s) => s.trim()).filter(Boolean);
+  const viaU = segs[0] === "u"; if (viaU) segs.shift();
+  if (segs.length !== 1) return null;
+  if (!viaU && /\.(ico|txt|php|html?|xml|json|js|css|png|jpe?g|gif|svg|env|map)$/i.test(segs[0])) return null; // robots / sondes, pas des pseudos
+  const p = segs[0].replace(/^@+/, "");
+  return /^[\w.]{2,24}$/.test(p) ? p : null;
+}
+
 const server = http.createServer(async (req, res) => {
-  const [, kind, arg] = decodeURIComponent(req.url.split("?")[0]).split("/");
+  let path; try { path = decodeURIComponent(req.url.split("?")[0]); } catch { path = req.url.split("?")[0]; }
+  const [, kind, arg] = path.split("/");
   console.log(new Date().toISOString(), req.method, kind, arg);
   try {
-    if (kind === "u" && arg) {
-      const pseudo = arg.replace(/^@/, "").trim();
+    const asked = kind === "v" || kind === "state" || !kind ? null : pseudoOf(path);
+    if (kind === "u" || asked) {
+      const pseudo = asked || "";
       if (!/^[\w.]{2,24}$/.test(pseudo)) { res.writeHead(200); return res.end("NOTFOUND\n"); }
       res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
       return res.end(await userOnce(pseudo));
