@@ -219,7 +219,8 @@ async function user(pseudo) {
 
 // Videos gardees en memoire : les joueurs d'une instance demandent la meme video au meme moment.
 // Un seul telechargement chez TikTok, puis envoi depuis la memoire (Range gere ici). Plus vieilles jetees au-dela de 150 Mo.
-const CACHE_MAX = 150 * 1024 * 1024, VIDEO_MAX = 40 * 1024 * 1024;
+// 64 Mo : les videos de plusieurs minutes depassent 40 Mo (mesure : 44 Mo) et etaient relayees a chaque requete.
+const CACHE_MAX = 150 * 1024 * 1024, VIDEO_MAX = 64 * 1024 * 1024;
 const vcache = new Map(); // slot -> { play, buf: Promise<Buffer|null>, size }
 let vbytes = 0;
 function dropVideo(slot) { const e = vcache.get(slot); if (e) { vbytes -= e.size; vcache.delete(slot); } }
@@ -298,4 +299,8 @@ const server = http.createServer(async (req, res) => {
   }
 });
 if (require.main === module) server.listen(PORT, () => console.log("WhoLiked server on :" + PORT));
+// Render gratuit s'endort apres 15 min sans visite (~50 s de reveil pour le premier joueur).
+// KEEP_AWAKE=1 dans Render : le serveur se visite lui-meme toutes les 10 min (RENDER_EXTERNAL_URL est fourni par Render).
+if (require.main === module && process.env.KEEP_AWAKE === "1" && process.env.RENDER_EXTERNAL_URL)
+  setInterval(() => axios.get(process.env.RENDER_EXTERNAL_URL, { timeout: 10000, validateStatus: () => true }).catch(() => {}), 10 * 60000);
 module.exports = { solveWaf, fetchPage, profile };
