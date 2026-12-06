@@ -15,7 +15,7 @@ const { _getUserLikedParams, _getUserRepostsParams } = require("@tobyg74/tiktok-
 const PORT = +process.env.PORT || 8787;
 const SLOTS = 4096;           // doit egaler le nombre d'URL /v/N pre-cuites dans le monde
 const PER_LIST = 40;          // videos tirees au hasard par liste et par joueur (une partie fait au plus 30 manches)
-const MAX_FETCH = 200;        // videos lues chez TikTok par liste (reponse apres ~12 s, le reste en fond)
+const MAX_FETCH = 300;        // videos lues chez TikTok par liste (reponse apres ~12 s, le reste en fond)
 const COOKIE = (process.env.TT_COOKIE || fs.readFileSync(__dirname + "/cookie.txt", "utf8")).trim();
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/107.0.0.0 Safari/537.36 Edg/107.0.1418.35";
 
@@ -36,11 +36,31 @@ const take = (v) => {
   return s;
 };
 // Videos lues recemment (toutes instances) : evitees pendant NO_REPEAT_MS dans les nouveaux tirages.
-const NO_REPEAT_MS = 12 * 3600000; // 12 h : sur 200 videos par joueur, on fait le tour avant de revoir les memes
-const playedAt = new Map(); // id TikTok -> date de lecture
-function markPlayed(id) {
-  playedAt.set(id, Date.now());
-  if (playedAt.size > 50000) for (const [k, t] of playedAt) if (Date.now() - t > NO_REPEAT_MS) playedAt.delete(k);
+const NO_REPEAT_MS = 30 * 86400000; // 30 j : jamais vues d'abord, puis les plus anciennement vues (ne bloque jamais)
+const PLAYED_MAX = 200000;           // ~7 Mo sur disque au maximum
+const playedAt = new Map(); // id TikTok -> date de lecture, dans l'ordre des lectures (la plus ancienne en tete)
+// Sauvegarde sur disque : l'historique survit aux mises a jour et redemarrages.
+// StateDirectory=wholiked dans le service systemd -> /var/lib/wholiked ; sinon a cote de server.js.
+const PLAYED_FILE = (process.env.STATE_DIRECTORY || __dirname) + "/played.json";
+let playedDirty = false;
+try {
+  for (const [id, t] of JSON.parse(fs.readFileSync(PLAYED_FILE, "utf8"))) if (Date.now() - t < NO_REPEAT_MS) playedAt.set(id, t);
+} catch (e) { if (e.code !== "ENOENT") console.error("historique illisible :", e.message); }
+function markPlayed(id, t = Date.now()) {
+  if ((playedAt.get(id) || 0) >= t) return;
+  playedAt.delete(id); playedAt.set(id, t); // en fin de Map : l'ordre reste chronologique
+  for (const k of playedAt.keys()) { if (playedAt.size <= PLAYED_MAX) break; playedAt.delete(k); }
+  playedDirty = true;
+}
+function savePlayed() {
+  if (!playedDirty) return;
+  playedDirty = false;
+  try { fs.writeFileSync(PLAYED_FILE + ".tmp", JSON.stringify([...playedAt])); fs.renameSync(PLAYED_FILE + ".tmp", PLAYED_FILE); }
+  catch (e) { console.error("sauvegarde historique impossible :", e.message); }
+}
+if (require.main === module) {
+  setInterval(savePlayed, 5 * 60000).unref();
+  for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { savePlayed(); process.exit(0); });
 }
 const recent = (v) => Date.now() - (playedAt.get(v.id) || 0) < NO_REPEAT_MS;
 
@@ -116,7 +136,7 @@ function readList(kind, id, secUid, hit) {
   const t0 = Date.now();
   const timer = setTimeout(() => { if (hit.list.length) answer(); }, FIRST_MS);
   (async () => {
-    for (; page < 12 && seenIds.size < MAX_FETCH; page++) { // ~1 video sur 6 n'a pas de lien lisible : il faut plus de 7 pages pour en avoir 200
+    for (; page < 16 && seenIds.size < MAX_FETCH; page++) { // ~1 video sur 6 n'a pas de lien lisible : ~12 pages pour en avoir 300
       if (Date.now() - t0 >= BG_MAX_MS) { why = "temps"; break; }
       const qs = kind === "L"
         ? _getUserLikedParams(id, secUid, 30).replace(/cursor=\d+/, "cursor=" + cursor)
@@ -349,48 +369,15 @@ function pseudoOf(path) {
   return /^[\w.]{2,24}$/.test(p) ? p : null;
 }
 
-// Limite anti-abus : demandes par adresse et par minute (un joueur reste tres en dessous),
-// plus un plafond global de nouveaux pseudos lus chez TikTok, qui protege le compte robot meme contre beaucoup d'adresses.
-// Derriere Tailscale Funnel ou Render, la vraie adresse est la derniere de x-forwarded-for (le relais remplace celle envoyee par le client).
-// Le port 8787 ne doit donc pas etre joignable directement (pare-feu), sinon l'en-tete serait falsifiable.
-const LIMITS = { u: 10, v: 600, autre: 120 };
-let hits = new Map(), hitsMin = 0;
-function tooMany(req, kind) {
-  const m = Math.floor(Date.now() / 60000);
-  if (m !== hitsMin) { hits = new Map(); hitsMin = m; }
-  let ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress).split(",").pop().trim();
-  if (ip.includes(":")) ip = ip.split(":").slice(0, 4).join(":"); // IPv6 : un abonne a tout un /64, on compte le /64
-  const n = (hits.get(kind + ip) || 0) + 1;
-  hits.set(kind + ip, n);
-  return n > LIMITS[kind];
-}
-const NEW_MAX = 60, NEW_WIN = 10 * 60000;
-let newAt = [];
-function newPseudoOk() {
-  const now = Date.now();
-  newAt = newAt.filter((t) => now - t < NEW_WIN);
-  if (newAt.length >= NEW_MAX) return false;
-  newAt.push(now);
-  return true;
-}
-
 const server = http.createServer(async (req, res) => {
   let path; try { path = decodeURIComponent(req.url.split("?")[0]); } catch { path = req.url.split("?")[0]; }
   const [, kind, arg] = path.split("/");
   console.log(new Date().toISOString(), req.method, kind, arg);
   try {
-    const asked = kind === "v" || kind === "state" || kind === "warm" || !kind ? null : pseudoOf(path);
-    const lim = kind === "u" || asked ? "u" : kind === "v" ? "v" : "autre";
-    if (tooMany(req, lim)) {
-      console.log("limite atteinte :", lim);
-      if (lim === "u") { res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }); return res.end("ERROR\nTrop de demandes : reessaie dans une minute\n"); }
-      res.writeHead(429, { "retry-after": "30" }); return res.end();
-    }
+    const asked = kind === "v" || kind === "state" || kind === "warm" || kind === "ping" || !kind ? null : pseudoOf(path); // /ping = racine (anciennes versions du monde)
     if (kind === "u" || asked) {
       const pseudo = asked || "";
       if (!/^[\w.]{2,24}$/.test(pseudo)) { res.writeHead(200); return res.end("NOTFOUND\n"); }
-      const k = pseudo.toLowerCase();
-      if (!profiles.has(k) && !inflight.has(k) && !newPseudoOk()) { res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }); return res.end("ERROR\nServeur tres demande : reessaie dans quelques minutes\n"); }
       res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
       return res.end(await userOnce(pseudo));
     }
@@ -423,7 +410,7 @@ async function inherit(base) {
     if (status !== 200 || !s || !Array.isArray(s.slots) || s.slots.length !== SLOTS) return "aucun etat (http " + status + ")";
     s.slots.forEach((v, i) => { slots[i] = v; if (v) slotOf.set(v.id, i); });
     nextSlot = s.nextSlot | 0;
-    for (const [id, t] of s.playedAt || []) playedAt.set(id, t);
+    for (const [id, t] of s.playedAt || []) markPlayed(id, t); // garde la date la plus recente des deux serveurs
     for (const [k, h] of s.lists || []) lists.set(k, h);
     BOOT = String(s.boot); // meme BOOT : le monde ne recharge pas les joueurs
     return `etat repris : ${s.slots.filter(Boolean).length} videos, ${lists.size} listes`;
@@ -440,4 +427,4 @@ if (require.main === module) {
 // KEEP_AWAKE=1 dans Render : le serveur se visite lui-meme toutes les 10 min (RENDER_EXTERNAL_URL est fourni par Render).
 if (require.main === module && process.env.KEEP_AWAKE === "1" && process.env.RENDER_EXTERNAL_URL)
   setInterval(() => axios.get(process.env.RENDER_EXTERNAL_URL, { timeout: 10000, validateStatus: () => true }).catch(() => {}), 10 * 60000);
-module.exports = { solveWaf, fetchPage, profile };
+module.exports = { solveWaf, fetchPage, profile, playedAt, markPlayed, savePlayed };
