@@ -369,15 +369,48 @@ function pseudoOf(path) {
   return /^[\w.]{2,24}$/.test(p) ? p : null;
 }
 
+// Limite anti-abus : demandes par adresse et par minute (un joueur reste tres en dessous),
+// plus un plafond global de nouveaux pseudos lus chez TikTok, qui protege le compte robot meme contre beaucoup d'adresses.
+// Derriere Tailscale Funnel ou Render, la vraie adresse est la derniere de x-forwarded-for (le relais remplace celle envoyee par le client).
+// Le port 8787 ne doit donc pas etre joignable directement (pare-feu), sinon l'en-tete serait falsifiable.
+const LIMITS = { u: 10, v: 600, autre: 120 };
+let hits = new Map(), hitsMin = 0;
+function tooMany(req, kind) {
+  const m = Math.floor(Date.now() / 60000);
+  if (m !== hitsMin) { hits = new Map(); hitsMin = m; }
+  let ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress).split(",").pop().trim();
+  if (ip.includes(":")) ip = ip.split(":").slice(0, 4).join(":"); // IPv6 : un abonne a tout un /64, on compte le /64
+  const n = (hits.get(kind + ip) || 0) + 1;
+  hits.set(kind + ip, n);
+  return n > LIMITS[kind];
+}
+const NEW_MAX = 60, NEW_WIN = 10 * 60000;
+let newAt = [];
+function newPseudoOk() {
+  const now = Date.now();
+  newAt = newAt.filter((t) => now - t < NEW_WIN);
+  if (newAt.length >= NEW_MAX) return false;
+  newAt.push(now);
+  return true;
+}
+
 const server = http.createServer(async (req, res) => {
   let path; try { path = decodeURIComponent(req.url.split("?")[0]); } catch { path = req.url.split("?")[0]; }
   const [, kind, arg] = path.split("/");
   console.log(new Date().toISOString(), req.method, kind, arg);
   try {
     const asked = kind === "v" || kind === "state" || kind === "warm" || kind === "ping" || !kind ? null : pseudoOf(path); // /ping = racine (anciennes versions du monde)
+    const lim = kind === "u" || asked ? "u" : kind === "v" ? "v" : "autre";
+    if (tooMany(req, lim)) {
+      console.log("limite atteinte :", lim);
+      if (lim === "u") { res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }); return res.end("ERROR\nTrop de demandes : reessaie dans une minute\n"); }
+      res.writeHead(429, { "retry-after": "30" }); return res.end();
+    }
     if (kind === "u" || asked) {
       const pseudo = asked || "";
       if (!/^[\w.]{2,24}$/.test(pseudo)) { res.writeHead(200); return res.end("NOTFOUND\n"); }
+      const k = pseudo.toLowerCase();
+      if (!profiles.has(k) && !inflight.has(k) && !newPseudoOk()) { res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }); return res.end("ERROR\nServeur tres demande : reessaie dans quelques minutes\n"); }
       res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
       return res.end(await userOnce(pseudo));
     }
