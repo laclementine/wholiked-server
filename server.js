@@ -21,7 +21,18 @@ const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 
 let BOOT = String(Date.now()); // les slots vivent en memoire : un redemarrage les invalide (sauf passage de relais)
 // Version affichee au monde (ligne 3 de la page d'accueil) : le monde previent les joueurs quand elle change.
-const VER = (process.env.RENDER_GIT_COMMIT || "local").slice(0, 12);
+// Sur nos serveurs, c'est le commit GitHub reellement installe (lu dans .git, mis a jour par wholiked-update) :
+// le menu debug du monde le compare au dernier commit de GitHub.
+function gitCommit() {
+  try {
+    const head = fs.readFileSync(__dirname + "/.git/HEAD", "utf8").trim();
+    if (!head.startsWith("ref: ")) return head; // HEAD detache : c'est deja le commit
+    const ref = head.slice(5);
+    try { return fs.readFileSync(__dirname + "/.git/" + ref, "utf8").trim(); }
+    catch { const l = fs.readFileSync(__dirname + "/.git/packed-refs", "utf8").split("\n").find((x) => x.endsWith(" " + ref)); return l ? l.split(" ")[0] : ""; }
+  } catch { return ""; }
+}
+const VER = (process.env.RENDER_GIT_COMMIT || gitCommit() || "local").slice(0, 12);
 const slots = new Array(SLOTS).fill(null); // slot -> { id, author, play }
 let nextSlot = 0;
 // Une meme video garde le meme slot (re-inscription, deux joueurs qui l'ont likee) :
