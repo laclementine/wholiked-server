@@ -240,15 +240,16 @@ async function user(pseudo) {
   const p = await profile(pseudo); // une erreur ici -> "ERROR" (Retry), pas "pseudo introuvable"
   if (!p) return "NOTFOUND\n";
   const { id: uid, secUid, uniqueId } = p;
-  // Les lignes "F" sont les REPUBLICATIONS : l'API favoris renvoie toujours ceux du compte du cookie (verifie).
-  const [likes, favs] = await Promise.all([
+  // Les lignes "F" sont les REPUBLICATIONS (toujours publiques : liste vide = rien republie, d'ou "F:NONE").
+  // Les favoris TikTok ne sont pas utilises : leur API renvoie toujours ceux du compte du cookie (verifie).
+  const [likes, reposts] = await Promise.all([
     fetchList("L", uid, secUid), // refus TikTok -> "ERROR" (Reessayer), pas "likes prives"
     fetchList("R", uid, secUid).catch(() => []),
   ]);
-  const out = ["OK", uniqueId, `L:${likes.length ? "OK" : "PRIVATE"}`, `F:${favs.length ? "OK" : "PRIVATE"}`];
+  const out = ["OK", uniqueId, `L:${likes.length ? "OK" : "PRIVATE"}`, `F:${reposts.length ? "OK" : "NONE"}`];
   for (const v of likes) out.push(`L|${take(v)}|${v.author}`);
-  for (const v of favs) out.push(`F|${take(v)}|${v.author}`);
-  out.push(`N|${likes.total || 0}|${favs.total || 0}`); // totaux charges ; ignore par les anciennes versions du monde
+  for (const v of reposts) out.push(`F|${take(v)}|${v.author}`);
+  out.push(`N|${likes.total || 0}|${reposts.total || 0}`); // totaux charges ; ignore par les anciennes versions du monde
   return out.join("\n") + "\n";
 }
 
