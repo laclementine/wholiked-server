@@ -66,9 +66,14 @@ function markPlayed(id, t = Date.now()) {
 function savePlayed() {
   if (!playedDirty) return;
   playedDirty = false;
-  try { fs.writeFileSync(PLAYED_FILE + ".tmp", JSON.stringify([...playedAt])); fs.renameSync(PLAYED_FILE + ".tmp", PLAYED_FILE); }
-  catch (e) { console.error("sauvegarde historique impossible :", e.message); }
+  try { fs.writeFileSync(PLAYED_FILE + ".tmp", JSON.stringify([...playedAt])); fs.renameSync(PLAYED_FILE + ".tmp", PLAYED_FILE); memState = "OK"; }
+  catch (e) { memState = "KO " + (e.code || "?"); console.error("sauvegarde historique impossible :", e.message); }
 }
+// Etat de la memoire sur disque, affiche dans le menu debug du monde (ligne 4 "MEM:") : OK si le dossier est inscriptible
+// (KO EROFS = commande StateDirectory jamais lancee sur ce serveur), puis selon la derniere sauvegarde.
+let memState;
+try { fs.accessSync(PLAYED_FILE.slice(0, PLAYED_FILE.lastIndexOf("/")), fs.constants.W_OK); memState = "OK"; }
+catch (e) { memState = "KO " + (e.code || "?"); }
 if (require.main === module) {
   setInterval(savePlayed, 5 * 60000).unref();
   for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { savePlayed(); process.exit(0); });
@@ -429,7 +434,7 @@ const server = http.createServer(async (req, res) => {
     if (kind === "v" && /^\d+$/.test(arg) && +arg < SLOTS) return await video(+arg, req, res);
     if (kind === "state") return sendState(req, res);
     if (kind === "warm") return sendWarm(req, res);
-    res.writeHead(200, { "content-type": "text/plain" }); res.end("WhoLiked server OK\n" + BOOT + "\nVER:" + VER + "\n" + diag.join("\n") + "\n"); // BOOT change a chaque redemarrage -> le monde recharge les joueurs
+    res.writeHead(200, { "content-type": "text/plain" }); res.end("WhoLiked server OK\n" + BOOT + "\nVER:" + VER + "\nMEM:" + memState + " " + playedAt.size + "\n" + diag.join("\n") + "\n"); // BOOT change a chaque redemarrage -> le monde recharge les joueurs
   } catch (e) {
     console.error(e.message);
     if (!res.headersSent) res.writeHead(200);
