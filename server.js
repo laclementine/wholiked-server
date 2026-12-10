@@ -476,11 +476,15 @@ const server = http.createServer(async (req, res) => {
 // historique "deja vues", listes chargees) : les parties en cours continuent sans coupure.
 // Cle derivee du cookie (meme valeur sur les deux serveurs, jamais affichee) : personne d'autre ne lit /state.
 const STATE_KEY = crypto.createHash("sha256").update("wholiked-relais:" + COOKIE).digest("hex").slice(0, 32);
+// Les deux serveurs ont des cookies TikTok differents : la synchro "deja vues" utilise sa propre cle,
+// SYNC_KEY (meme valeur dans /etc/wholiked/env des deux serveurs, 16 car. minimum). Sans elle, pas de synchro.
+const SYNC_KEY = (process.env.SYNC_KEY || "").trim().length >= 16 ? process.env.SYNC_KEY.trim() : "";
 function sendState(req, res) {
-  const k = Buffer.from(new URL(req.url, "http://x").searchParams.get("k") || "");
-  const want = Buffer.from(STATE_KEY);
-  if (k.length !== want.length || !crypto.timingSafeEqual(k, want)) { res.writeHead(404); return res.end(); }
-  const since = +new URL(req.url, "http://x").searchParams.get("played") || 0;
+  const q = new URL(req.url, "http://x").searchParams;
+  const since = +q.get("played") || 0;
+  const k = Buffer.from(q.get("k") || "");
+  const want = Buffer.from(since ? SYNC_KEY : STATE_KEY);
+  if (!want.length || k.length !== want.length || !crypto.timingSafeEqual(k, want)) { res.writeHead(404); return res.end(); }
   if (since) { // synchro entre les deux serveurs : seulement les videos vues depuis "since"
     res.writeHead(200, { "content-type": "application/json" });
     return res.end(JSON.stringify({ playedAt: [...playedAt].filter(([, t]) => t > since) }));
@@ -508,13 +512,13 @@ let peerSince = Date.now() - NO_REPEAT_MS, peerState = "";
 async function syncPeer(base) {
   try {
     const asked = Date.now();
-    const { status, data } = await axios.get(base + "/state?k=" + STATE_KEY + "&played=" + (peerSince - 10 * 60000), { timeout: 20000, validateStatus: () => true });
+    const { status, data } = await axios.get(base + "/state?k=" + encodeURIComponent(SYNC_KEY) + "&played=" + (peerSince - 10 * 60000), { timeout: 20000, validateStatus: () => true });
     if (status !== 200 || !data || !Array.isArray(data.playedAt)) { peerState = "http " + status; return; }
     for (const [id, t] of data.playedAt) if (asked - t < NO_REPEAT_MS) markPlayed(id, t); // garde la date la plus recente
     peerSince = asked; peerState = "OK " + data.playedAt.length;
   } catch (e) { peerState = "injoignable"; }
 }
-if (require.main === module && process.env.PEER_URL) {
+if (require.main === module && process.env.PEER_URL && SYNC_KEY) {
   syncPeer(process.env.PEER_URL);
   setInterval(() => syncPeer(process.env.PEER_URL), 2 * 60000).unref();
 }
@@ -529,4 +533,4 @@ if (require.main === module) {
 // KEEP_AWAKE=1 dans Render : le serveur se visite lui-meme toutes les 10 min (RENDER_EXTERNAL_URL est fourni par Render).
 if (require.main === module && process.env.KEEP_AWAKE === "1" && process.env.RENDER_EXTERNAL_URL)
   setInterval(() => axios.get(process.env.RENDER_EXTERNAL_URL, { timeout: 10000, validateStatus: () => true }).catch(() => {}), 10 * 60000);
-module.exports = { solveWaf, fetchPage, profile, playedAt, markPlayed, savePlayed, keyPiece, KEYS, K_START, K_END, syncPeer, STATE_KEY };
+module.exports = { solveWaf, fetchPage, profile, playedAt, markPlayed, savePlayed, keyPiece, KEYS, K_START, K_END, syncPeer };
