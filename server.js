@@ -21,18 +21,7 @@ const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 
 let BOOT = String(Date.now()); // les slots vivent en memoire : un redemarrage les invalide (sauf passage de relais)
 // Version affichee au monde (ligne 3 de la page d'accueil) : le monde previent les joueurs quand elle change.
-// Sur nos serveurs, c'est le commit GitHub reellement installe (lu dans .git, mis a jour par wholiked-update) :
-// le menu debug du monde le compare au dernier commit de GitHub.
-function gitCommit() {
-  try {
-    const head = fs.readFileSync(__dirname + "/.git/HEAD", "utf8").trim();
-    if (!head.startsWith("ref: ")) return head; // HEAD detache : c'est deja le commit
-    const ref = head.slice(5);
-    try { return fs.readFileSync(__dirname + "/.git/" + ref, "utf8").trim(); }
-    catch { const l = fs.readFileSync(__dirname + "/.git/packed-refs", "utf8").split("\n").find((x) => x.endsWith(" " + ref)); return l ? l.split(" ")[0] : ""; }
-  } catch { return ""; }
-}
-const VER = (process.env.RENDER_GIT_COMMIT || gitCommit() || "local").slice(0, 12);
+const VER = (process.env.RENDER_GIT_COMMIT || "local").slice(0, 12);
 const slots = new Array(SLOTS).fill(null); // slot -> { id, author, play }
 let nextSlot = 0;
 // Une meme video garde le meme slot (re-inscription, deux joueurs qui l'ont likee) :
@@ -66,14 +55,9 @@ function markPlayed(id, t = Date.now()) {
 function savePlayed() {
   if (!playedDirty) return;
   playedDirty = false;
-  try { fs.writeFileSync(PLAYED_FILE + ".tmp", JSON.stringify([...playedAt])); fs.renameSync(PLAYED_FILE + ".tmp", PLAYED_FILE); memState = "OK"; }
-  catch (e) { memState = "KO " + (e.code || "?"); console.error("sauvegarde historique impossible :", e.message); }
+  try { fs.writeFileSync(PLAYED_FILE + ".tmp", JSON.stringify([...playedAt])); fs.renameSync(PLAYED_FILE + ".tmp", PLAYED_FILE); }
+  catch (e) { console.error("sauvegarde historique impossible :", e.message); }
 }
-// Etat de la memoire sur disque, affiche dans le menu debug du monde (ligne 4 "MEM:") : OK si le dossier est inscriptible
-// (KO EROFS = commande StateDirectory jamais lancee sur ce serveur), puis selon la derniere sauvegarde.
-let memState;
-try { fs.accessSync(PLAYED_FILE.slice(0, PLAYED_FILE.lastIndexOf("/")), fs.constants.W_OK); memState = "OK"; }
-catch (e) { memState = "KO " + (e.code || "?"); }
 if (require.main === module) {
   setInterval(savePlayed, 5 * 60000).unref();
   for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { savePlayed(); process.exit(0); });
@@ -392,11 +376,14 @@ function pseudoOf(path) {
 // Le port 8787 ne doit donc pas etre joignable directement (pare-feu), sinon l'en-tete serait falsifiable.
 const LIMITS = { u: 10, v: 600, autre: 120 };
 let hits = new Map(), hitsMin = 0;
+function clientIp(req) {
+  const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress).split(",").pop().trim();
+  return ip.includes(":") ? ip.split(":").slice(0, 4).join(":") : ip; // IPv6 : un abonne a tout un /64, on compte le /64
+}
 function tooMany(req, kind) {
   const m = Math.floor(Date.now() / 60000);
   if (m !== hitsMin) { hits = new Map(); hitsMin = m; }
-  let ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress).split(",").pop().trim();
-  if (ip.includes(":")) ip = ip.split(":").slice(0, 4).join(":"); // IPv6 : un abonne a tout un /64, on compte le /64
+  const ip = clientIp(req);
   const n = (hits.get(kind + ip) || 0) + 1;
   hits.set(kind + ip, n);
   return n > LIMITS[kind];
@@ -411,20 +398,47 @@ function newPseudoOk() {
   return true;
 }
 
+// Pseudo tape seul (sans le lien) : VRChat interdit au monde de fabriquer un lien, il envoie donc le pseudo
+// 2 caracteres a la fois avec des liens pre-faits /k/<n> (un chargement / 5 s : ~30 s pour 10 caracteres).
+// n < 1444 : paire de caracteres ; 1444..1481 : dernier caractere seul ; K_START : on recommence ; K_END : pseudo complet -> profil.
+// Les morceaux sont regroupes par adresse : deux joueurs sur la meme connexion qui valident en meme temps se melangeraient
+// (shortcut: rare, le joueur voit "introuvable" et recommence ; ajouter un jeton si ca devient genant).
+const KEYS = "abcdefghijklmnopqrstuvwxyz0123456789._", K2 = KEYS.length * KEYS.length;
+const K_START = K2 + KEYS.length, K_END = K_START + 1, TYPING_MS = 6 * 3600000;
+const typing = new Map(); // adresse -> { buf : pseudo en cours, last : dernier pseudo complet (rechargements), t }
+function keyPiece(ip, n) { // renvoie le pseudo a charger (fin), "" pour un morceau, null si rien a charger
+  const now = Date.now();
+  if (typing.size > 5000) for (const [k, e] of typing) if (now - e.t > TYPING_MS) typing.delete(k);
+  let e = typing.get(ip);
+  if (!e || now - e.t > TYPING_MS) { e = { buf: "", last: "", t: now }; typing.set(ip, e); }
+  e.t = now;
+  if (n === K_START) { e.buf = ""; return ""; }
+  if (n === K_END) { const p = e.buf || e.last; e.buf = ""; e.last = p; return p || null; } // fin seule = rechargement du dernier pseudo
+  if (e.buf.length < 30) e.buf += n < K2 ? KEYS[Math.floor(n / KEYS.length)] + KEYS[n % KEYS.length] : KEYS[n - K2];
+  return "";
+}
+
 const server = http.createServer(async (req, res) => {
   let path; try { path = decodeURIComponent(req.url.split("?")[0]); } catch { path = req.url.split("?")[0]; }
   const [, kind, arg] = path.split("/");
   console.log(new Date().toISOString(), req.method, kind, arg);
   try {
-    const asked = kind === "v" || kind === "state" || kind === "warm" || kind === "ping" || !kind ? null : pseudoOf(path); // /ping = racine (anciennes versions du monde)
-    const lim = kind === "u" || asked ? "u" : kind === "v" ? "v" : "autre";
+    const asked = kind === "v" || kind === "state" || kind === "warm" || kind === "ping" || kind === "k" || !kind ? null : pseudoOf(path); // /ping = racine (anciennes versions du monde)
+    const keyN = kind === "k" && /^\d+$/.test(arg) && +arg <= K_END ? +arg : -1;
+    const lim = kind === "u" || asked || keyN === K_END ? "u" : kind === "v" ? "v" : "autre";
     if (tooMany(req, lim)) {
       console.log("limite atteinte :", lim);
       if (lim === "u") { res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }); return res.end("ERROR\nTrop de demandes : reessaie dans une minute\n"); }
       res.writeHead(429, { "retry-after": "30" }); return res.end();
     }
-    if (kind === "u" || asked) {
-      const pseudo = asked || "";
+    let typed = null;
+    if (keyN >= 0) {
+      typed = keyPiece(clientIp(req), keyN);
+      if (keyN !== K_END) { res.writeHead(200, { "content-type": "text/plain" }); return res.end("PIECE\n"); }
+      if (!typed) { res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }); return res.end("ERROR\nPseudo perdu : reessaie\n"); }
+    }
+    if (kind === "u" || asked || typed) {
+      const pseudo = asked || typed || "";
       if (!/^[\w.]{2,24}$/.test(pseudo)) { res.writeHead(200); return res.end("NOTFOUND\n"); }
       const k = pseudo.toLowerCase();
       if (!profiles.has(k) && !inflight.has(k) && !newPseudoOk()) { res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }); return res.end("ERROR\nServeur tres demande : reessaie dans quelques minutes\n"); }
@@ -434,7 +448,7 @@ const server = http.createServer(async (req, res) => {
     if (kind === "v" && /^\d+$/.test(arg) && +arg < SLOTS) return await video(+arg, req, res);
     if (kind === "state") return sendState(req, res);
     if (kind === "warm") return sendWarm(req, res);
-    res.writeHead(200, { "content-type": "text/plain" }); res.end("WhoLiked server OK\n" + BOOT + "\nVER:" + VER + "\nMEM:" + memState + " " + playedAt.size + "\n" + diag.join("\n") + "\n"); // BOOT change a chaque redemarrage -> le monde recharge les joueurs
+    res.writeHead(200, { "content-type": "text/plain" }); res.end("WhoLiked server OK\n" + BOOT + "\nVER:" + VER + "\n" + diag.join("\n") + "\n"); // BOOT change a chaque redemarrage -> le monde recharge les joueurs
   } catch (e) {
     console.error(e.message);
     if (!res.headersSent) res.writeHead(200);
@@ -477,4 +491,4 @@ if (require.main === module) {
 // KEEP_AWAKE=1 dans Render : le serveur se visite lui-meme toutes les 10 min (RENDER_EXTERNAL_URL est fourni par Render).
 if (require.main === module && process.env.KEEP_AWAKE === "1" && process.env.RENDER_EXTERNAL_URL)
   setInterval(() => axios.get(process.env.RENDER_EXTERNAL_URL, { timeout: 10000, validateStatus: () => true }).catch(() => {}), 10 * 60000);
-module.exports = { solveWaf, fetchPage, profile, playedAt, markPlayed, savePlayed };
+module.exports = { solveWaf, fetchPage, profile, playedAt, markPlayed, savePlayed, keyPiece, KEYS, K_START, K_END };
