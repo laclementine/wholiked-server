@@ -21,7 +21,18 @@ const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 
 let BOOT = String(Date.now()); // les slots vivent en memoire : un redemarrage les invalide (sauf passage de relais)
 // Version affichee au monde (ligne 3 de la page d'accueil) : le monde previent les joueurs quand elle change.
-const VER = (process.env.RENDER_GIT_COMMIT || "local").slice(0, 12);
+// Sur nos serveurs, c'est le commit GitHub reellement installe (lu dans .git, mis a jour par wholiked-update) :
+// le menu debug du monde le compare au dernier commit de GitHub.
+function gitCommit() {
+  try {
+    const head = fs.readFileSync(__dirname + "/.git/HEAD", "utf8").trim();
+    if (!head.startsWith("ref: ")) return head; // HEAD detache : c'est deja le commit
+    const ref = head.slice(5);
+    try { return fs.readFileSync(__dirname + "/.git/" + ref, "utf8").trim(); }
+    catch { const l = fs.readFileSync(__dirname + "/.git/packed-refs", "utf8").split("\n").find((x) => x.endsWith(" " + ref)); return l ? l.split(" ")[0] : ""; }
+  } catch { return ""; }
+}
+const VER = (process.env.RENDER_GIT_COMMIT || gitCommit() || "local").slice(0, 12);
 const slots = new Array(SLOTS).fill(null); // slot -> { id, author, play }
 let nextSlot = 0;
 // Une meme video garde le meme slot (re-inscription, deux joueurs qui l'ont likee) :
@@ -55,9 +66,14 @@ function markPlayed(id, t = Date.now()) {
 function savePlayed() {
   if (!playedDirty) return;
   playedDirty = false;
-  try { fs.writeFileSync(PLAYED_FILE + ".tmp", JSON.stringify([...playedAt])); fs.renameSync(PLAYED_FILE + ".tmp", PLAYED_FILE); }
-  catch (e) { console.error("sauvegarde historique impossible :", e.message); }
+  try { fs.writeFileSync(PLAYED_FILE + ".tmp", JSON.stringify([...playedAt])); fs.renameSync(PLAYED_FILE + ".tmp", PLAYED_FILE); memState = "OK"; }
+  catch (e) { memState = "KO " + (e.code || "?"); console.error("sauvegarde historique impossible :", e.message); }
 }
+// Etat de la memoire sur disque, affiche dans le menu debug du monde (ligne 4 "MEM:") : OK si le dossier est inscriptible
+// (KO EROFS = commande StateDirectory jamais lancee sur ce serveur), puis selon la derniere sauvegarde.
+let memState;
+try { fs.accessSync(PLAYED_FILE.slice(0, PLAYED_FILE.lastIndexOf("/")), fs.constants.W_OK); memState = "OK"; }
+catch (e) { memState = "KO " + (e.code || "?"); }
 if (require.main === module) {
   setInterval(savePlayed, 5 * 60000).unref();
   for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { savePlayed(); process.exit(0); });
@@ -448,7 +464,7 @@ const server = http.createServer(async (req, res) => {
     if (kind === "v" && /^\d+$/.test(arg) && +arg < SLOTS) return await video(+arg, req, res);
     if (kind === "state") return sendState(req, res);
     if (kind === "warm") return sendWarm(req, res);
-    res.writeHead(200, { "content-type": "text/plain" }); res.end("WhoLiked server OK\n" + BOOT + "\nVER:" + VER + "\n" + diag.join("\n") + "\n"); // BOOT change a chaque redemarrage -> le monde recharge les joueurs
+    res.writeHead(200, { "content-type": "text/plain" }); res.end("WhoLiked server OK\n" + BOOT + "\nVER:" + VER + "\nMEM:" + memState + " " + playedAt.size + "\n" + diag.join("\n") + "\n"); // BOOT change a chaque redemarrage -> le monde recharge les joueurs
   } catch (e) {
     console.error(e.message);
     if (!res.headersSent) res.writeHead(200);
@@ -464,6 +480,11 @@ function sendState(req, res) {
   const k = Buffer.from(new URL(req.url, "http://x").searchParams.get("k") || "");
   const want = Buffer.from(STATE_KEY);
   if (k.length !== want.length || !crypto.timingSafeEqual(k, want)) { res.writeHead(404); return res.end(); }
+  const since = +new URL(req.url, "http://x").searchParams.get("played") || 0;
+  if (since) { // synchro entre les deux serveurs : seulement les videos vues depuis "since"
+    res.writeHead(200, { "content-type": "application/json" });
+    return res.end(JSON.stringify({ playedAt: [...playedAt].filter(([, t]) => t > since) }));
+  }
   const fresh = [...lists].filter(([, h]) => Date.now() - h.t < 30 * 60000);
   res.writeHead(200, { "content-type": "application/json" });
   res.end(JSON.stringify({ boot: BOOT, nextSlot, slots, playedAt: [...playedAt], lists: fresh }));
@@ -480,6 +501,23 @@ async function inherit(base) {
     return `etat repris : ${s.slots.filter(Boolean).length} videos, ${lists.size} listes`;
   } catch (e) { return "pas de relais : " + String(e.message).slice(0, 60); }
 }
+// Synchro de l'historique "deja vues" avec l'autre serveur (PEER_URL = son adresse https) : toutes les 2 min,
+// on recupere ce qu'il a vu depuis la derniere fois. Meme route /state et meme cle que le relais : pas de nouveau pont.
+// L'autre serveur eteint : la requete echoue sans bruit et on reprend au prochain tour (rien n'est perdu, "since" ne bouge pas).
+let peerSince = Date.now() - NO_REPEAT_MS, peerState = "";
+async function syncPeer(base) {
+  try {
+    const asked = Date.now();
+    const { status, data } = await axios.get(base + "/state?k=" + STATE_KEY + "&played=" + (peerSince - 10 * 60000), { timeout: 20000, validateStatus: () => true });
+    if (status !== 200 || !data || !Array.isArray(data.playedAt)) { peerState = "http " + status; return; }
+    for (const [id, t] of data.playedAt) if (asked - t < NO_REPEAT_MS) markPlayed(id, t); // garde la date la plus recente
+    peerSince = asked; peerState = "OK " + data.playedAt.length;
+  } catch (e) { peerState = "injoignable"; }
+}
+if (require.main === module && process.env.PEER_URL) {
+  syncPeer(process.env.PEER_URL);
+  setInterval(() => syncPeer(process.env.PEER_URL), 2 * 60000).unref();
+}
 if (require.main === module) {
   const base = process.env.INHERIT_FROM || process.env.RENDER_EXTERNAL_URL;
   (base ? inherit(base) : Promise.resolve("premier demarrage")).then((msg) => {
@@ -491,4 +529,4 @@ if (require.main === module) {
 // KEEP_AWAKE=1 dans Render : le serveur se visite lui-meme toutes les 10 min (RENDER_EXTERNAL_URL est fourni par Render).
 if (require.main === module && process.env.KEEP_AWAKE === "1" && process.env.RENDER_EXTERNAL_URL)
   setInterval(() => axios.get(process.env.RENDER_EXTERNAL_URL, { timeout: 10000, validateStatus: () => true }).catch(() => {}), 10 * 60000);
-module.exports = { solveWaf, fetchPage, profile, playedAt, markPlayed, savePlayed, keyPiece, KEYS, K_START, K_END };
+module.exports = { solveWaf, fetchPage, profile, playedAt, markPlayed, savePlayed, keyPiece, KEYS, K_START, K_END, syncPeer, STATE_KEY };
