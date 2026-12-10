@@ -78,6 +78,21 @@ if (require.main === module) {
   setInterval(savePlayed, 5 * 60000).unref();
   for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { savePlayed(); process.exit(0); });
 }
+// Copie de secours de l'historique de l'autre serveur, deposee par la surveillance de l'hote (seed.json, format de /state) :
+// sert quand l'autre serveur s'est eteint d'un coup et ne peut plus etre interroge. Fusionnee puis supprimee.
+const SEED_FILE = PLAYED_FILE.slice(0, PLAYED_FILE.lastIndexOf("/")) + "/seed.json";
+function loadSeed() {
+  let raw;
+  try { raw = fs.readFileSync(SEED_FILE, "utf8"); } catch { return 0; }
+  try { fs.unlinkSync(SEED_FILE); } catch {}
+  let n = 0;
+  try {
+    for (const [id, t] of JSON.parse(raw).playedAt || []) if (typeof id === "string" && Date.now() - t < NO_REPEAT_MS) { markPlayed(id, +t); n++; }
+    console.log("copie de l'autre serveur fusionnee : " + n + " videos vues");
+  } catch (e) { console.error("copie de l'autre serveur illisible :", e.message); }
+  return n;
+}
+if (require.main === module) { loadSeed(); setInterval(loadSeed, 30000).unref(); }
 const recent = (v) => Date.now() - (playedAt.get(v.id) || 0) < NO_REPEAT_MS;
 
 async function fetchPage(path, qs) {
@@ -533,4 +548,4 @@ if (require.main === module) {
 // KEEP_AWAKE=1 dans Render : le serveur se visite lui-meme toutes les 10 min (RENDER_EXTERNAL_URL est fourni par Render).
 if (require.main === module && process.env.KEEP_AWAKE === "1" && process.env.RENDER_EXTERNAL_URL)
   setInterval(() => axios.get(process.env.RENDER_EXTERNAL_URL, { timeout: 10000, validateStatus: () => true }).catch(() => {}), 10 * 60000);
-module.exports = { solveWaf, fetchPage, profile, playedAt, markPlayed, savePlayed, keyPiece, KEYS, K_START, K_END, syncPeer };
+module.exports = { solveWaf, fetchPage, profile, playedAt, markPlayed, savePlayed, loadSeed, keyPiece, KEYS, K_START, K_END, syncPeer };
