@@ -118,14 +118,23 @@ async function fetchPage(path, qs) {
 const FIRST_MS = +process.env.FIRST_MS || 12000; // le joueur attend au plus ~12 s (+ la page en cours)
 const BG_MAX_MS = 180000;     // chargement en fond : 3 min max
 const lists = new Map(); // kind+id -> { t, list }
+// Une liste (~300 liens TikTok) pese plusieurs centaines de Ko : l'ancien plafond de 2000 listes depassait la memoire
+// de Node (~520 Mo) -> 3 plantages la nuit du 10/12 (970 pseudos). On jette les listes perimees (> 30 min, liens expires)
+// et on en garde 500 au plus, les plus anciennes partant d'abord.
+const LISTS_MAX = 500;
+function keepList(key, hit) {
+  const now = Date.now();
+  for (const [k, h] of lists) if (now - h.t > 30 * 60000) lists.delete(k);
+  lists.delete(key); lists.set(key, hit); // en fin de Map : la plus recente
+  for (const k of lists.keys()) { if (lists.size <= LISTS_MAX) break; lists.delete(k); }
+}
 async function fetchList(kind, id, secUid) {
   const key = kind + id;
   let hit = lists.get(key);
   if (!hit || Date.now() - hit.t > 30 * 60000) {
     hit = { t: Date.now(), list: [] };
     await readList(kind, id, secUid, hit); // rend la main apres la 1re salve ; la liste continue de grandir
-    if (lists.size > 2000) lists.clear();
-    if (hit.list.length) lists.set(key, hit); // liste vide non gardee : le joueur peut la rendre publique puis Retry
+    if (hit.list.length) keepList(key, hit); // liste vide non gardee : le joueur peut la rendre publique puis Retry
   }
   const list = [...hit.list];
   for (let i = list.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [list[i], list[j]] = [list[j], list[i]]; }
@@ -515,7 +524,7 @@ async function inherit(base) {
     s.slots.forEach((v, i) => { slots[i] = v; if (v) slotOf.set(v.id, i); });
     nextSlot = s.nextSlot | 0;
     for (const [id, t] of s.playedAt || []) markPlayed(id, t); // garde la date la plus recente des deux serveurs
-    for (const [k, h] of s.lists || []) lists.set(k, h);
+    for (const [k, h] of s.lists || []) keepList(k, h);
     BOOT = String(s.boot); // meme BOOT : le monde ne recharge pas les joueurs
     return `etat repris : ${s.slots.filter(Boolean).length} videos, ${lists.size} listes`;
   } catch (e) { return "pas de relais : " + String(e.message).slice(0, 60); }
@@ -548,4 +557,4 @@ if (require.main === module) {
 // KEEP_AWAKE=1 dans Render : le serveur se visite lui-meme toutes les 10 min (RENDER_EXTERNAL_URL est fourni par Render).
 if (require.main === module && process.env.KEEP_AWAKE === "1" && process.env.RENDER_EXTERNAL_URL)
   setInterval(() => axios.get(process.env.RENDER_EXTERNAL_URL, { timeout: 10000, validateStatus: () => true }).catch(() => {}), 10 * 60000);
-module.exports = { solveWaf, fetchPage, profile, playedAt, markPlayed, savePlayed, loadSeed, keyPiece, KEYS, K_START, K_END, syncPeer };
+module.exports = { solveWaf, fetchPage, profile, playedAt, markPlayed, savePlayed, loadSeed, keepList, lists, keyPiece, KEYS, K_START, K_END, syncPeer };
