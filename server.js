@@ -168,6 +168,7 @@ function note(kind, pages, items, raw, why, t0) {
 
 // Remplit hit.list page apres page. La promesse rendue se resout des que FIRST_MS est passe (ou a la fin),
 // et echoue seulement si la toute premiere page est refusee.
+let reading = 0; // listes en cours de lecture chez TikTok (diagnostic)
 function readList(kind, id, secUid, hit) {
   const seenIds = new Set();
   let cursor = 0, raw = 0, page = 0, why = "max", answered = false, ok, ko, firstAt = 0;
@@ -200,7 +201,8 @@ function readList(kind, id, secUid, hit) {
     const early = answered ? ` reponse_a=${firstAt}` : "";
     answer();
     note(kind, page, hit.list.length, raw, why + early, t0);
-  })().catch((e) => { clearTimeout(timer); answer(e); });
+  })().catch((e) => { clearTimeout(timer); answer(e); }).finally(() => { reading--; });
+  reading++;
   return ready;
 }
 
@@ -301,7 +303,7 @@ const CACHE_MAX = 150 * 1024 * 1024, VIDEO_MAX = 64 * 1024 * 1024;
 // telechargement complet, 5 a 15 s de plus sur la 1re video). Le fichier complet reste en memoire pour les autres joueurs.
 const vcache = new Map(); // slot -> entree (voir getVideo)
 let vbytes = 0;
-function dropVideo(slot) { const e = vcache.get(slot); if (e) { vbytes -= e.size; vcache.delete(slot); } }
+function dropVideo(slot) { const e = vcache.get(slot); if (e) { e.dropped = true; vbytes -= e.size; vcache.delete(slot); } }
 function getVideo(slot, v) {
   const e = vcache.get(slot);
   if (e && e.play === v.play && !e.failed) { vcache.delete(slot); vcache.set(slot, e); return e; } // plus recent en dernier
@@ -327,9 +329,12 @@ function getVideo(slot, v) {
     }
     entry.buf = Buffer.allocUnsafe(total); entry.size = total; vbytes += total;
     for (const k of vcache.keys()) { if (vbytes <= CACHE_MAX) break; if (k !== slot) dropVideo(k); }
-    r.data.on("data", (c) => { const n = Math.min(c.length, total - entry.got); c.copy(entry.buf, entry.got, 0, n); entry.got += n; entry.wake(); });
-    r.data.on("end", () => { entry.done = entry.got === total; if (!entry.done) fail("coupee a " + entry.got); entry.wake(); });
-    r.data.on("error", (err) => fail(err.message));
+    // TikTok qui se tait en plein envoi : sans ce delai, la video et les joueurs qui l'attendent restaient en memoire pour toujours
+    let idle; const arm = () => { clearTimeout(idle); idle = setTimeout(() => r.data.destroy(new Error("TikTok muet 30 s")), 30000); };
+    arm();
+    r.data.on("data", (c) => { arm(); const n = Math.min(c.length, total - entry.got); c.copy(entry.buf, entry.got, 0, n); entry.got += n; entry.wake(); });
+    r.data.on("end", () => { clearTimeout(idle); entry.done = entry.got === total; if (!entry.done) fail("coupee a " + entry.got); entry.wake(); });
+    r.data.on("error", (err) => { clearTimeout(idle); fail(err.message); });
     return true;
   })().catch((err) => { fail(err.message); return false; });
   function fail(msg) {
@@ -343,15 +348,18 @@ function getVideo(slot, v) {
 }
 
 // envoie buf[start..end] au fur et a mesure de l'arrivee ; false si le telechargement a echoue en route
+const streaming = new Set(); // envois en cours (diagnostic : une video retenue par un envoi bloque reste en memoire)
 async function sendRange(entry, res, start, end) {
   let pos = start, closed = false;
-  res.on("close", () => { closed = true; entry.wake(); });
+  streaming.add(res); res.wlEntry = entry;
+  res.on("close", () => { closed = true; streaming.delete(res); entry.wake(); });
   while (pos <= end && !closed) {
     const upto = Math.min(entry.got, end + 1);
     if (upto > pos) { const ok = res.write(entry.buf.subarray(pos, upto)); pos = upto; if (!ok) await new Promise((r) => { const f = () => { res.off("drain", f); res.off("close", f); r(); }; res.on("drain", f); res.on("close", f); }); continue; }
-    if (entry.failed) return false;
+    if (entry.failed) { streaming.delete(res); return false; }
     await entry.more();
   }
+  streaming.delete(res);
   res.end();
   return true;
 }
@@ -369,7 +377,10 @@ function sendWarm(req, res) {
   res.end(WARM.subarray(start, end + 1));
 }
 
+let relays = 0; // relais directs en cours (videos trop grosses pour la memoire)
 async function video(slot, req, res) {
+  // joueur qui ne lit plus rien pendant 90 s (connexion decrochee sans fermeture) : on coupe, la video est liberee
+  res.setTimeout(90000, () => res.destroy());
   const v = slots[slot];
   if (!v) { res.writeHead(404); return res.end(); }
   markPlayed(v.id);
@@ -397,6 +408,9 @@ async function video(slot, req, res) {
   const h = { "content-type": "video/mp4", "accept-ranges": "bytes" };
   for (const k of ["content-length", "content-range"]) if (up.headers[k]) h[k] = up.headers[k];
   res.writeHead(up.status, h);
+  relays++;
+  let done = false; const stop = () => { if (done) return; done = true; relays--; up.data.destroy(); };
+  res.on("close", stop); up.data.on("end", stop); up.data.on("error", stop); // joueur parti : on arrete aussi le telechargement TikTok
   up.data.pipe(res);
 }
 
@@ -462,6 +476,7 @@ const server = http.createServer(async (req, res) => {
   let path; try { path = decodeURIComponent(req.url.split("?")[0]); } catch { path = req.url.split("?")[0]; }
   const [, kind, arg] = path.split("/");
   console.log(new Date().toISOString(), req.method, kind, arg);
+  countReq(req, kind);
   try {
     const asked = kind === "v" || kind === "state" || kind === "warm" || kind === "ping" || kind === "k" || !kind ? null : pseudoOf(path); // /ping = racine (anciennes versions du monde)
     const keyN = kind === "k" && /^\d+$/.test(arg) && +arg <= K_END ? +arg : -1;
@@ -546,6 +561,39 @@ if (require.main === module && process.env.PEER_URL && SYNC_KEY) {
   syncPeer(process.env.PEER_URL);
   setInterval(() => syncPeer(process.env.PEER_URL), 2 * 60000).unref();
 }
+// ---------- diagnostic (une ligne "diag" par minute dans le journal ; que des compteurs, aucun en-tete ni adresse) ----------
+// Type de client deduit du User-Agent, jamais enregistre tel quel. VRChat passe par 3 clients : textes (Unity),
+// lecteur video, et yt-dlp qui se presente comme un navigateur. But : voir qui appelle le serveur avant de filtrer.
+function clientKind(ua) {
+  if (!ua) return "vide";
+  if (/UnityPlayer|UnityWebRequest/i.test(ua)) return "unity";
+  if (/AVPro|stagefright|ExoPlayer|NSPlayer|Windows-Media|Lavf|libmpv|VLC|AppleCoreMedia|Dalvik/i.test(ua)) return "lecteur";
+  if (/curl|wget|python|Go-http|axios|node-fetch|undici|java|okhttp|bot|spider|crawl|scan/i.test(ua)) return "robot";
+  if (/Mozilla/i.test(ua)) return "navig";
+  return "autre";
+}
+let reqCount = {};
+function countReq(req, kind) {
+  const k = (["u", "v", "k", "warm", "state"].includes(kind) ? kind : kind ? "autre" : "racine") + ":" + clientKind(req.headers["user-agent"]);
+  reqCount[k] = (reqCount[k] || 0) + 1;
+}
+const MO = (b) => Math.round(b / 1048576);
+function diagLine() {
+  const m = process.memoryUsage();
+  let items = 0, chars = 0;
+  for (const h of lists.values()) for (const v of h.list) { items++; chars += v.play.length + v.id.length + v.author.length; }
+  let held = 0, heldN = 0; const seen = new Set();
+  for (const res of streaming) { const e = res.wlEntry; if (e && e.dropped && !seen.has(e)) { seen.add(e); held += e.size; heldN++; } } // sorties du cache mais encore en envoi
+  const reqs = Object.entries(reqCount).sort((a, b) => b[1] - a[1]).map(([k, n]) => k + "=" + n).join(" ");
+  reqCount = {};
+  server.getConnections((err, socks) => console.log(
+    `diag rss=${MO(m.rss)} tas=${MO(m.heapUsed)}/${MO(m.heapTotal)} hors-tas=${MO(m.external)} buffers=${MO(m.arrayBuffers)}` +
+    ` | listes=${lists.size} videos=${items} ~${MO(chars * 2)}Mo lectures=${reading} profils=${profiles.size}` +
+    ` | cache=${vcache.size}v/${MO(vbytes)}Mo envois=${streaming.size} retenues=${heldN}v/${MO(held)}Mo relais=${relays}` +
+    ` | sockets=${err ? "?" : socks} vues=${playedAt.size} | req/min ${reqs || "-"}`));
+}
+if (require.main === module) setInterval(diagLine, 60000).unref();
+
 if (require.main === module) {
   const base = process.env.INHERIT_FROM || process.env.RENDER_EXTERNAL_URL;
   (base ? inherit(base) : Promise.resolve("premier demarrage")).then((msg) => {
@@ -557,4 +605,4 @@ if (require.main === module) {
 // KEEP_AWAKE=1 dans Render : le serveur se visite lui-meme toutes les 10 min (RENDER_EXTERNAL_URL est fourni par Render).
 if (require.main === module && process.env.KEEP_AWAKE === "1" && process.env.RENDER_EXTERNAL_URL)
   setInterval(() => axios.get(process.env.RENDER_EXTERNAL_URL, { timeout: 10000, validateStatus: () => true }).catch(() => {}), 10 * 60000);
-module.exports = { solveWaf, fetchPage, profile, playedAt, markPlayed, savePlayed, loadSeed, keepList, lists, keyPiece, KEYS, K_START, K_END, syncPeer };
+module.exports = { solveWaf, fetchPage, profile, playedAt, markPlayed, savePlayed, loadSeed, keepList, lists, slots, vcache, server, diagLine, relaysNow: () => relays, keyPiece, KEYS, K_START, K_END, syncPeer };
