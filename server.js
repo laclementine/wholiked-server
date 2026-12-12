@@ -169,16 +169,25 @@ function note(kind, pages, items, raw, why, t0) {
 // Remplit hit.list page apres page. La promesse rendue se resout des que FIRST_MS est passe (ou a la fin),
 // et echoue seulement si la toute premiere page est refusee.
 let reading = 0; // listes en cours de lecture chez TikTok (diagnostic)
+// Diagnostic du 12/12 : 30 lectures simultanees (tout le monde se reinscrit apres un redemarrage) -> tas a 855 Mo,
+// retombe a 58 Mo une fois finies. Chaque joueur recoit sa 1re reponse sans attendre ; la SUITE de la lecture (pages en
+// fond) passe par une file : 6 au plus en meme temps.
+const BG_READS = 6;
+let bgActive = 0; const bgQueue = [];
+const bgAcquire = () => bgActive < BG_READS ? (bgActive++, Promise.resolve()) : new Promise((r) => bgQueue.push(r));
+function bgRelease() { const next = bgQueue.shift(); if (next) next(); else bgActive--; }
 function readList(kind, id, secUid, hit) {
   const seenIds = new Set();
   let cursor = 0, raw = 0, page = 0, why = "max", answered = false, ok, ko, firstAt = 0;
   const ready = new Promise((res, rej) => { ok = res; ko = rej; });
   const answer = (err) => { if (answered) return; answered = true; firstAt = hit.list.length; err ? ko(err) : ok(); };
   const t0 = Date.now();
+  let bg = false, tBg = 0; // tBg : debut de la suite en fond (l'attente dans la file ne compte pas dans BG_MAX_MS)
   const timer = setTimeout(() => { if (hit.list.length) answer(); }, FIRST_MS);
   (async () => {
     for (; page < 16 && seenIds.size < MAX_FETCH; page++) { // ~1 video sur 6 n'a pas de lien lisible : ~12 pages pour en avoir 300
-      if (Date.now() - t0 >= BG_MAX_MS) { why = "temps"; break; }
+      if (answered && !bg) { await bgAcquire(); bg = true; tBg = Date.now(); } // joueur deja servi : la suite attend son tour
+      if (Date.now() - (bg ? tBg : t0) >= BG_MAX_MS) { why = "temps"; break; }
       const qs = kind === "L"
         ? _getUserLikedParams(id, secUid, 30).replace(/cursor=\d+/, "cursor=" + cursor)
         : _getUserRepostsParams(secUid, cursor, 30);
@@ -201,7 +210,7 @@ function readList(kind, id, secUid, hit) {
     const early = answered ? ` reponse_a=${firstAt}` : "";
     answer();
     note(kind, page, hit.list.length, raw, why + early, t0);
-  })().catch((e) => { clearTimeout(timer); answer(e); }).finally(() => { reading--; });
+  })().catch((e) => { clearTimeout(timer); answer(e); }).finally(() => { reading--; if (bg) bgRelease(); });
   reading++;
   return ready;
 }
@@ -588,7 +597,7 @@ function diagLine() {
   reqCount = {};
   server.getConnections((err, socks) => console.log(
     `diag rss=${MO(m.rss)} tas=${MO(m.heapUsed)}/${MO(m.heapTotal)} hors-tas=${MO(m.external)} buffers=${MO(m.arrayBuffers)}` +
-    ` | listes=${lists.size} videos=${items} ~${MO(chars * 2)}Mo lectures=${reading} profils=${profiles.size}` +
+    ` | listes=${lists.size} videos=${items} ~${MO(chars * 2)}Mo lectures=${reading} fond=${bgActive}+${bgQueue.length}attente profils=${profiles.size}` +
     ` | cache=${vcache.size}v/${MO(vbytes)}Mo envois=${streaming.size} retenues=${heldN}v/${MO(held)}Mo relais=${relays}` +
     ` | sockets=${err ? "?" : socks} vues=${playedAt.size} | req/min ${reqs || "-"}`));
 }
@@ -605,4 +614,4 @@ if (require.main === module) {
 // KEEP_AWAKE=1 dans Render : le serveur se visite lui-meme toutes les 10 min (RENDER_EXTERNAL_URL est fourni par Render).
 if (require.main === module && process.env.KEEP_AWAKE === "1" && process.env.RENDER_EXTERNAL_URL)
   setInterval(() => axios.get(process.env.RENDER_EXTERNAL_URL, { timeout: 10000, validateStatus: () => true }).catch(() => {}), 10 * 60000);
-module.exports = { solveWaf, fetchPage, profile, playedAt, markPlayed, savePlayed, loadSeed, keepList, lists, slots, vcache, server, diagLine, relaysNow: () => relays, keyPiece, KEYS, K_START, K_END, syncPeer };
+module.exports = { fetchList, bgNow: () => [bgActive, bgQueue.length], solveWaf, fetchPage, profile, playedAt, markPlayed, savePlayed, loadSeed, keepList, lists, slots, vcache, server, diagLine, relaysNow: () => relays, keyPiece, KEYS, K_START, K_END, syncPeer };
