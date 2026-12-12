@@ -95,16 +95,48 @@ function loadSeed() {
 if (require.main === module) { loadSeed(); setInterval(loadSeed, 30000).unref(); }
 const recent = (v) => Date.now() - (playedAt.get(v.id) || 0) < NO_REPEAT_MS;
 
-async function fetchPage(path, qs) {
-  const svc = new TiktokService();
-  const url = new URL(`https://www.tiktok.com${path}?${qs}`);
-  const sig = svc.generateSignature(url);
+// Signatures TikTok : la bibliotheque monte 2 faux navigateurs (jsdom) neufs par page puis les jette : ~34 ms de CPU par page
+// et beaucoup de memoire a ramasser quand des dizaines de listes se lisent ensemble. On en garde un seul, charge une fois
+// (~15 ms par page). S'il plante, ou si TikTok refuse une page signee avec lui, on le jette et on refait la page avec un neuf.
+const signer = new TiktokService();
+const { JSDOM } = require(require.resolve("jsdom", { paths: [require.resolve("@tobyg74/tiktok-api-dl")] }));
+let signWin = null, signUses = 0;
+const signStats = { neufs: 0, relances: 0 }; // diagnostic
+function dropSignWindow() { try { if (signWin) signWin.close(); } catch {} signWin = null; }
+function signWindow() {
+  if (signWin && signUses < 1000) { signUses++; return signWin; } // renouvele de temps en temps : son etat interne ne grossit pas sans fin
+  dropSignWindow();
+  const w = new JSDOM("", signer.getJsdomOptions()).window;
+  w.eval(signer.signaturejs);
+  w.byted_acrawler.init({ aid: 24, dfp: true });
+  w.eval(signer.webmssdk);
+  signWin = w; signUses = 1; signStats.neufs++;
+  return w;
+}
+// Meme requete qu'avant (generateSignature puis generateXBogus, qui rajoute _signature une 2e fois avant de calculer le X-Bogus).
+function signUrl(url) {
+  const w = signWindow();
+  const sig = w.byted_acrawler.sign({ url: url.toString() });
   url.searchParams.append("_signature", sig);
-  url.searchParams.append("X-Bogus", svc.generateXBogus(url, sig));
-  const { data } = await axios.get(url.toString(), {
-    timeout: 15000,
-    headers: { "user-agent": UA, cookie: COOKIE, "x-tt-params": svc.generateXTTParams(url.searchParams.toString()) },
-  });
+  url.searchParams.append("_signature", sig);
+  url.searchParams.append("X-Bogus", w._0x32d649(url.searchParams.toString()));
+}
+async function fetchPage(path, qs, retry = true) {
+  const again = () => { dropSignWindow(); signStats.relances++; return fetchPage(path, qs, false); }; // une seule relance, navigateur neuf
+  const url = new URL(`https://www.tiktok.com${path}?${qs}`);
+  try { signUrl(url); } catch (e) { if (retry) return again(); throw e; }
+  let data;
+  try {
+    ({ data } = await axios.get(url.toString(), {
+      timeout: 15000,
+      headers: { "user-agent": UA, cookie: COOKIE, "x-tt-params": signer.generateXTTParams(url.searchParams.toString()) },
+    }));
+  } catch (e) {
+    const st = e.response && e.response.status;
+    if (retry && st >= 400 && st < 500) return again(); // refus (4xx) : peut-etre la signature
+    throw e; // delai depasse, panne TikTok : pas la faute du navigateur
+  }
+  if (retry && (!data || typeof data !== "object")) return again(); // reponse vide ou page HTML : signature refusee ?
   return data || {};
 }
 
@@ -597,7 +629,7 @@ function diagLine() {
   reqCount = {};
   server.getConnections((err, socks) => console.log(
     `diag rss=${MO(m.rss)} tas=${MO(m.heapUsed)}/${MO(m.heapTotal)} hors-tas=${MO(m.external)} buffers=${MO(m.arrayBuffers)}` +
-    ` | listes=${lists.size} videos=${items} ~${MO(chars * 2)}Mo lectures=${reading} fond=${bgActive}+${bgQueue.length}attente profils=${profiles.size}` +
+    ` | listes=${lists.size} videos=${items} ~${MO(chars * 2)}Mo lectures=${reading} fond=${bgActive}+${bgQueue.length}attente signeur=${signStats.neufs}neufs/${signStats.relances}relances profils=${profiles.size}` +
     ` | cache=${vcache.size}v/${MO(vbytes)}Mo envois=${streaming.size} retenues=${heldN}v/${MO(held)}Mo relais=${relays}` +
     ` | sockets=${err ? "?" : socks} vues=${playedAt.size} | req/min ${reqs || "-"}`));
 }
@@ -614,4 +646,4 @@ if (require.main === module) {
 // KEEP_AWAKE=1 dans Render : le serveur se visite lui-meme toutes les 10 min (RENDER_EXTERNAL_URL est fourni par Render).
 if (require.main === module && process.env.KEEP_AWAKE === "1" && process.env.RENDER_EXTERNAL_URL)
   setInterval(() => axios.get(process.env.RENDER_EXTERNAL_URL, { timeout: 10000, validateStatus: () => true }).catch(() => {}), 10 * 60000);
-module.exports = { fetchList, bgNow: () => [bgActive, bgQueue.length], solveWaf, fetchPage, profile, playedAt, markPlayed, savePlayed, loadSeed, keepList, lists, slots, vcache, server, diagLine, relaysNow: () => relays, keyPiece, KEYS, K_START, K_END, syncPeer };
+module.exports = { fetchList, bgNow: () => [bgActive, bgQueue.length], solveWaf, fetchPage, signWindow, signStats,profile, playedAt, markPlayed, savePlayed, loadSeed, keepList, lists, slots, vcache, server, diagLine, relaysNow: () => relays, keyPiece, KEYS, K_START, K_END, syncPeer };
