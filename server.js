@@ -14,7 +14,11 @@ const { TiktokService } = require("@tobyg74/tiktok-api-dl/lib/services/tiktokSer
 const { _getUserLikedParams, _getUserRepostsParams } = require("@tobyg74/tiktok-api-dl/lib/constants/params");
 
 const PORT = +process.env.PORT || 8787;
-const SLOTS = +process.env.SLOTS || 4096; // doit egaler le nombre d'URL /v/N pre-cuites dans le monde
+const SLOTS = +process.env.SLOTS || 16384; // doit egaler le nombre d'URL /v/N pre-cuites dans le monde
+// Les instances ouvertes avant le monde du 16/12/2026 n'ont que 4096 liens : elles ne recoivent que des numeros en dessous.
+// Le nouveau monde se reconnait a ses liens : /u//pseudo (deux barres) et /k/<n>?w ; les anciens serveurs les comprennent aussi.
+const OLD_SLOTS = Math.min(4096, SLOTS);
+const isNewWorld = (url) => url.startsWith("/u//") || /^\/k\/\d+\?w$/.test(url);
 // Videos tirees au hasard par liste et par joueur : 25, pour une partie de 50 manches a 2 joueurs. Avec 40, les 4096 numeros
 // faisaient un tour complet en 2 a 5 min la nuit (inscriptions des 14 et 15/12 rejouees) : des numeros d'une partie en cours
 // passaient a la video d'un autre joueur (~18 % des manches d'une partie de 8 min ; 0 % avec 25 et le recyclage ci-dessous).
@@ -46,10 +50,11 @@ let slotAge = Infinity; // diagnostic : plus jeune numero recycle depuis la dern
 // l'historique "deja passee" du monde, tenu par numero de slot, la reconnait.
 const slotOf = new Map(); // id TikTok -> slot
 const held = (v) => { const s = slots[slotOf.get(v.id)]; return !!s && s.id === v.id; };
-const take = (v) => {
+const take = (v, max = SLOTS) => { // max : nombre de liens que le monde du joueur connait
   const old = slotOf.get(v.id);
-  if (old !== undefined && slots[old] && slots[old].id === v.id) { slots[old] = v; touch(old); return old; }
-  const [s, used] = slotUse.entries().next().value;
+  if (old !== undefined && old < max && slots[old] && slots[old].id === v.id) { slots[old] = v; touch(old); return old; }
+  let s, used;
+  for ([s, used] of slotUse) if (s < max) break; // le plus ancien ; s'arrete au 1er tour pour le nouveau monde
   slotAge = Math.min(slotAge, Date.now() - used); touch(s);
   if (slots[s] && slotOf.get(slots[s].id) === s) slotOf.delete(slots[s].id);
   slots[s] = v; slotOf.set(v.id, s);
@@ -359,13 +364,13 @@ async function profile(pseudo) {
 
 // Deux demandes simultanees du meme pseudo (double clic, Retry) partagent le meme travail.
 const inflight = new Map();
-function userOnce(pseudo) {
-  const k = pseudo.toLowerCase();
-  if (!inflight.has(k)) inflight.set(k, user(pseudo).finally(() => inflight.delete(k)));
+function userOnce(pseudo, max) {
+  const k = pseudo.toLowerCase() + "/" + max;
+  if (!inflight.has(k)) inflight.set(k, user(pseudo, max).finally(() => inflight.delete(k)));
   return inflight.get(k);
 }
 
-async function user(pseudo) {
+async function user(pseudo, max) {
   const p = await profile(pseudo); // une erreur ici -> "ERROR" (Retry), pas "pseudo introuvable"
   if (!p) return "NOTFOUND\n";
   const { id: uid, secUid, uniqueId } = p;
@@ -376,8 +381,8 @@ async function user(pseudo) {
     fetchList("R", uid, secUid).catch(() => []),
   ]);
   const out = ["OK", uniqueId, `L:${likes.length ? "OK" : "PRIVATE"}`, `F:${reposts.length ? "OK" : "NONE"}`];
-  for (const v of likes) out.push(`L|${take(v)}|${v.author}`);
-  for (const v of reposts) out.push(`F|${take(v)}|${v.author}`);
+  for (const v of likes) out.push(`L|${take(v, max)}|${v.author}`);
+  for (const v of reposts) out.push(`F|${take(v, max)}|${v.author}`);
   out.push(`N|${likes.total || 0}|${reposts.total || 0}`); // totaux charges ; ignore par les anciennes versions du monde
   return out.join("\n") + "\n";
 }
@@ -821,10 +826,10 @@ const server = http.createServer(async (req, res) => {
     if (kind === "u" || asked || typed) {
       const pseudo = asked || typed || "";
       if (!/^[\w.]{2,24}$/.test(pseudo)) { res.writeHead(200); return res.end("NOTFOUND\n"); }
-      const k = pseudo.toLowerCase();
-      if (!profiles.has(k) && !inflight.has(k) && !newPseudoOk()) { res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }); return res.end("ERROR\nServeur tres demande : reessaie dans quelques minutes\n"); }
+      const k = pseudo.toLowerCase(), max = isNewWorld(req.url) ? SLOTS : OLD_SLOTS;
+      if (!profiles.has(k) && !inflight.has(k + "/" + max) && !newPseudoOk()) { res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }); return res.end("ERROR\nServeur tres demande : reessaie dans quelques minutes\n"); }
       res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
-      return res.end(await userOnce(pseudo));
+      return res.end(await userOnce(pseudo, max));
     }
     if (kind === "v" && /^\d+$/.test(arg) && +arg < SLOTS) return await video(+arg, req, res);
     if (kind === "state") return sendState(req, res);
