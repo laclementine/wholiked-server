@@ -211,14 +211,17 @@ async function fetchList(kind, id, secUid) {
 // a defaut 1080p / 6 Mb/s. TikTok sert d'habitude du H.264 540-720p a ~1 Mb/s ; certaines videos "original" montent
 // a 15-24 Mb/s sans version plus legere : le lecteur VRChat recevait les premieres images puis calait (debit trop haut
 // pour le serveur et les joueurs). Celles-la (pick -> null) passent par la conversion plus bas, ou sont ecartees sans ffmpeg.
+// La plus legere d'au moins 540p, depuis le 16/12 : la connexion du serveur sature le soir (-18 % a envoyer, mesure sur 150 videos).
 const CAPS = [[720, 3e6], [1080, 6e6]];
 function pick(vi) {
   const fits = (w, h, fps, br, dim, bps) => Math.min(w || 0, h || 0) <= dim && !(fps > 60) && !(br > bps);
   const alts = (vi.bitrateInfo || []).filter((b) => b.CodecType === "h264" && b.PlayAddr && (b.PlayAddr.UrlList || []).length);
   for (const [dim, bps] of CAPS) {
-    if (fits(vi.width, vi.height, 0, vi.bitrate, dim, bps)) return { play: vi.playAddr };
-    const alt = alts.filter((b) => fits(b.PlayAddr.Width, b.PlayAddr.Height, b.BitrateFPS, b.Bitrate, dim, bps)).sort((a, b) => b.Bitrate - a.Bitrate)[0];
-    if (alt) return { play: alt.PlayAddr.UrlList[0] };
+    const ok = alts.filter((b) => fits(b.PlayAddr.Width, b.PlayAddr.Height, b.BitrateFPS, b.Bitrate, dim, bps)).sort((a, b) => a.Bitrate - b.Bitrate);
+    const light = ok.find((b) => b.Bitrate > 0 && Math.min(b.PlayAddr.Width, b.PlayAddr.Height) >= 540), main = fits(vi.width, vi.height, 0, vi.bitrate, dim, bps);
+    if (light && !(main && vi.bitrate <= light.Bitrate)) return { play: light.PlayAddr.UrlList[0] };
+    if (main) return { play: vi.playAddr };
+    if (ok.length) return { play: ok[ok.length - 1].PlayAddr.UrlList[0] };
   }
   return null;
 }
@@ -425,7 +428,7 @@ const CONV_SECS = 36;                  // ce qui peut s'afficher dans une manche
 const PER_CONV = 5;                    // au plus 5 par tirage de 25
 const CONV_KEEP_MS = 3600000, CONV_DISK = 1024 ** 3, DISK_FREE = 1.5 * 1024 ** 3; // gardee 1 h apres sa derniere lecture, 1 Go en tout
 const CONV_QUEUE = { images: 4, lourde: 1 }; // en attente au plus, en plus de celle en cours (une file pour chaque)
-const tune = { wait: 35000, live: 8000, kill: 60000 }; // attente au plus : joueur seul (prechargement) / partie deja a l'ecran / ffmpeg
+const tune = { wait: 35000, live: 18000, kill: 60000 }; // attente au plus : joueur seul (prechargement) / partie deja a l'ecran / ffmpeg
 const convTune = (o) => Object.assign(tune, o); // tests
 const convStats = { images: 0, lourde: 0, ratees: 0, remplacees: 0 }, convWait = { images: 0, lourde: 0 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -587,7 +590,8 @@ async function convImages(v, dir, signal) {
 
 // Video a convertir demandee par un joueur : on attend qu'elle soit prete. Si elle echoue ou tarde, une autre video du meme
 // joueur (alt) prend ce numero pour tout le monde : la manche reste juste, et le monde n'affiche pas l'auteur.
-// Une seule adresse = l'hote qui precharge : on a le temps. Deux adresses = la manche est a l'ecran : on n'attend presque plus.
+// Une seule adresse = l'hote qui precharge : on a le temps. Deux adresses = les autres prechargent aussi (monde du 16/12 au soir :
+// 14 a 20 s apres le debut de la manche d'avant) : il reste ~18 s avant l'affichage.
 async function settle(slot, v, ip, res) {
   const j = convert(v);
   j.ips.add(ip); if (j.ips.size > 1 && !j.live) j.live = Date.now();
@@ -662,14 +666,65 @@ function getVideo(slot, v) {
   return entry;
 }
 
+// Une manche montre 34 s de video et le lecteur telechargeait le fichier entier : 41 % du volume pour rien (150 videos mesurees).
+// On s'arrete d'envoyer apres SHOWN_SECS de video ; la suite ne part que si la connexion est encore ouverte HOLD_MS plus tard.
+const SHOWN_SECS = 42, HOLD_MS = 60000;
+function mp4Box(b, type, from = 0) { // contenu de la 1re boite MP4 de ce type ; next : position de la suivante
+  for (let p = from; p + 8 <= b.length;) {
+    const n = b.readUInt32BE(p); if (n < 8) return null;
+    if (b.toString("latin1", p + 4, p + 8) === type) return p + n > b.length ? null : Object.assign(b.subarray(p + 8, p + n), { next: p + n });
+    p += n;
+  }
+  return null;
+}
+// Position dans le fichier du 1er bloc qui commence apres SHOWN_SECS, son et image compris ; Infinity : tout envoyer (courte, ou format inattendu)
+function cutAt(moov) {
+  let cut = 0;
+  for (let tr = mp4Box(moov, "trak"); tr; tr = mp4Box(moov, "trak", tr.next)) {
+    const mdia = mp4Box(tr, "mdia"), mdhd = mp4Box(mdia, "mdhd"), stbl = mp4Box(mp4Box(mdia, "minf"), "stbl");
+    const stts = mp4Box(stbl, "stts"), stsc = mp4Box(stbl, "stsc"), stco = mp4Box(stbl, "stco"), co = stco || mp4Box(stbl, "co64");
+    let left = SHOWN_SECS * mdhd.readUInt32BE(mdhd[0] ? 20 : 12), n = 0, found = false;
+    for (let i = 0; i < stts.readUInt32BE(4) && !found; i++) {
+      const c = stts.readUInt32BE(8 + i * 8), d = stts.readUInt32BE(12 + i * 8);
+      if (c * d > left) { n += Math.floor(left / d); found = true; } else { n += c; left -= c * d; }
+    }
+    if (!found) return Infinity; // piste plus courte
+    const chunks = co.readUInt32BE(4), runs = stsc.readUInt32BE(4);
+    let k = 0, run = 0;
+    for (let s = 0; k < chunks && s <= n; k++) { // k : 1er bloc qui commence apres l'echantillon n
+      while (run + 1 < runs && stsc.readUInt32BE(8 + (run + 1) * 12) <= k + 1) run++;
+      s += stsc.readUInt32BE(12 + run * 12);
+    }
+    if (k >= chunks) return Infinity;
+    cut = Math.max(cut, stco ? co.readUInt32BE(8 + k * 4) : Number(co.readBigUInt64BE(8 + k * 8)));
+  }
+  return cut || Infinity;
+}
+function holdAt(entry) {
+  if (entry.hold) return entry.hold;
+  const b = entry.buf.subarray(0, entry.got);
+  try {
+    const moov = mp4Box(b, "moov");
+    if (moov) return (entry.hold = cutAt(moov));
+  } catch { return (entry.hold = Infinity); }
+  if (entry.done || b.indexOf("mdat", 0, "latin1") >= 0) entry.hold = Infinity; // index a la fin du fichier : tout envoyer
+  return Infinity;
+}
+const until = (res, ev, ms) => new Promise((ok) => { // attend cet evenement, le depart du joueur, ou ms
+  const f = () => { clearTimeout(t); res.off(ev, f); res.off("close", f); ok(); }, t = ms && setTimeout(f, ms);
+  res.on(ev, f); if (ev !== "close") res.on("close", f);
+});
 // envoie buf[start..end] au fur et a mesure de l'arrivee ; false si le telechargement a echoue en route
 const streaming = new Set(); // envois en cours (diagnostic : une video retenue par un envoi bloque reste en memoire)
 async function sendRange(entry, res, start, end) {
   let pos = start, closed = false;
+  const t0 = Date.now();
   streaming.add(res); res.wlEntry = entry;
   res.on("close", () => { closed = true; streaming.delete(res); entry.wake(); });
   while (pos <= end && !closed) {
-    const upto = Math.min(entry.got, end + 1);
+    const hold = holdAt(entry), wait = t0 + HOLD_MS - Date.now();
+    if (pos === hold && wait > 0) { await until(res, "close", wait); continue; }
+    const upto = Math.min(entry.got, end + 1, pos < hold && wait > 0 ? hold : Infinity);
     if (upto > pos) { const ok = res.write(entry.buf.subarray(pos, upto)); pos = upto; if (!ok) await new Promise((r) => { const f = () => { res.off("drain", f); res.off("close", f); r(); }; res.on("drain", f); res.on("close", f); }); continue; }
     if (entry.failed) { streaming.delete(res); return false; }
     await entry.more();
@@ -742,7 +797,18 @@ async function video(slot, req, res) {
   relays++;
   let done = false; const stop = () => { if (done) return; done = true; relays--; up.data.destroy(); };
   res.on("close", stop); up.data.on("end", stop); up.data.on("error", stop); // joueur parti : on arrete aussi le telechargement TikTok
-  up.data.pipe(res);
+  // meme arret apres la partie visible (une video de 54 min partait en entier vers chaque joueur)
+  const t0 = Date.now(); let pos = +(/^bytes=(\d+)/.exec(req.headers.range || "") || [0, 0])[1], head = pos ? null : { buf: Buffer.alloc(0), got: 0 };
+  try {
+    for await (const c of up.data) {
+      const from = pos; pos += c.length;
+      if (head) { head.buf = Buffer.concat([head.buf, c]); head.got = head.buf.length; holdAt(head); if (head.hold || head.got > 16e6) { src.hold = head.hold; head = null; } }
+      if (!res.write(c)) await until(res, "drain");
+      const wait = t0 + HOLD_MS - Date.now();
+      if (from < src.hold && pos >= src.hold && wait > 0) await until(res, "close", wait);
+    }
+    res.end();
+  } catch { res.destroy(); } // coupure TikTok ou joueur parti
 }
 
 // pseudo demande, meme si le joueur a abime le lien dans VRChat : /u/x, /x, /u//x, /u/@x, /u/x/ -> "x" ; sinon null
@@ -945,4 +1011,4 @@ if (require.main === module) {
 // KEEP_AWAKE=1 dans Render : le serveur se visite lui-meme toutes les 10 min (RENDER_EXTERNAL_URL est fourni par Render).
 if (require.main === module && process.env.KEEP_AWAKE === "1" && process.env.RENDER_EXTERNAL_URL)
   setInterval(() => axios.get(process.env.RENDER_EXTERNAL_URL, { timeout: 10000, validateStatus: () => true }).catch(() => {}), 10 * 60000);
-module.exports = { take, slotOf, slotUse, failedAt, jobs, convStats, convert, convOk, listItem, convReady, convClean, convTune, syncPeer, PEERS, fetchList, bgNow: () => [bgActive, bgQueue.length], solveWaf, fetchPage, signWindow, signStats,profile, playedAt, markPlayed, savePlayed, loadSeed, keepList, lists, slots, vcache, server, diagLine, relaysNow: () => relays, keyPiece, KEYS, K_START, K_END, syncPeer };
+module.exports = { pick, holdAt, take, slotOf, slotUse, failedAt, jobs, convStats, convert, convOk, listItem, convReady, convClean, convTune, syncPeer, PEERS, fetchList, bgNow: () => [bgActive, bgQueue.length], solveWaf, fetchPage, signWindow, signStats,profile, playedAt, markPlayed, savePlayed, loadSeed, keepList, lists, slots, vcache, server, diagLine, relaysNow: () => relays, keyPiece, KEYS, K_START, K_END, syncPeer };
