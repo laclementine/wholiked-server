@@ -90,7 +90,7 @@ try { fs.accessSync(PLAYED_FILE.slice(0, PLAYED_FILE.lastIndexOf("/")), fs.const
 catch (e) { memState = "KO " + (e.code || "?"); }
 if (require.main === module) {
   setInterval(savePlayed, 5 * 60000).unref();
-  for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { savePlayed(); process.exit(0); });
+  for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { savePlayed(); saveRelay(); process.exit(0); });
 }
 // Copie de secours de l'historique de l'autre serveur, deposee par la surveillance de l'hote (seed.json, format de /state) :
 // sert quand l'autre serveur s'est eteint d'un coup et ne peut plus etre interroge. Fusionnee puis supprimee.
@@ -170,24 +170,60 @@ async function fetchPage(path, qs, retry = true) {
 const LIST_TTL = 2 * 3600000;
 const FIRST_MS = +process.env.FIRST_MS || 12000; // le joueur attend au plus ~12 s (+ la page en cours)
 const BG_MAX_MS = 180000;     // chargement en fond : 3 min max
+const LIST_OLD = 12 * 3600000; // passe 2 h, la liste ne sert plus que de secours si TikTok refuse de la relire
 const lists = new Map(); // kind+id -> { t, list }
 // Une liste (~300 liens TikTok) pese plusieurs centaines de Ko : l'ancien plafond de 2000 listes depassait la memoire
-// de Node (~520 Mo) -> 3 plantages la nuit du 10/12 (970 pseudos). On jette les listes perimees (> LIST_TTL)
+// de Node (~520 Mo) -> 3 plantages la nuit du 10/12 (970 pseudos). On jette les listes perimees (> LIST_OLD)
 // et on en garde 1200 au plus (pic de la nuit du 13/12 avec 2 h : 1208 ; ~200 videos par liste, tas limite a 1200 Mo).
 const LISTS_MAX = 1200;
 function keepList(key, hit) {
   const now = Date.now();
-  for (const [k, h] of lists) if (now - h.t > LIST_TTL) lists.delete(k);
+  for (const [k, h] of lists) if (now - h.t > LIST_OLD) lists.delete(k);
   lists.delete(key); lists.set(key, hit); // en fin de Map : la plus recente
   for (const k of lists.keys()) { if (lists.size <= LISTS_MAX) break; lists.delete(k); }
+}
+// 1re page vide sans code de statut = TikTok bloque notre adresse (de vrais likes prives ont un statut 0). 3 de suite : on arrete
+// de demander 20 s, puis UN SEUL essai part ; encore vide : 40 s, 80 s, 2 min au plus (le monde reessaie seul toutes les 5 min).
+const FREINE = "TikTok freine : reessaie dans quelques minutes";
+const brake = { L: { n: 0, until: 0, wait: 0, probe: false }, R: { n: 0, until: 0, wait: 0, probe: false } };
+function braking(kind, empty) {
+  const b = brake[kind], now = Date.now();
+  if (!empty) { Object.assign(b, { n: 0, until: 0, wait: 0, probe: false }); return false; }
+  if (++b.n >= 3 && (b.probe || b.until <= now)) { b.wait = Math.min(b.wait * 2 || 20000, 120000); b.until = now + b.wait; b.probe = false; tokens = Math.min(tokens, 5); } // et on reprend doucement
+  return true;
+}
+function blocked(kind) {
+  const b = brake[kind], now = Date.now();
+  if (b.until > now) return true;
+  if (b.wait) { b.until = now + 20000; b.probe = true; } // fin de pause : celui-ci essaie, les autres attendent sa reponse (20 s : delai max d'une page)
+  return false;
+}
+// Rythme des pages de listes. Mesure du 13 au 16/12 : jamais de blocage jusqu'a ~30 listes en 5 min (~200 pages), blocage a chaque
+// fois a partir de ~40 (~290 pages), toujours apres un redemarrage (tout le monde se reinscrit d'un coup). Ici : 40 pages d'un coup puis
+// 0,6/s, soit 220 au plus en 5 min. La 1re page (celle que le joueur attend) passe avant les suites, qui laissent 20 places libres.
+const PACE = 0.6, BURST = 40, KEEP = 20;
+let tokens = BURST, tokAt = Date.now();
+async function turn(first) {
+  for (const t0 = Date.now(); ;) {
+    const now = Date.now();
+    tokens = Math.min(BURST, tokens + Math.max(0, now - tokAt) / 1000 * PACE); tokAt = now;
+    if (tokens >= (first ? 1 : KEEP)) { tokens--; return; }
+    if (first && now - t0 > 15000) throw new Error(FREINE); // trop de monde d'un coup : le monde reessaie seul
+    await new Promise((r) => setTimeout(r, 500));
+  }
 }
 async function fetchList(kind, id, secUid) {
   const key = kind + id;
   let hit = lists.get(key);
   if (!hit || Date.now() - hit.t > LIST_TTL) {
-    hit = { t: Date.now(), list: [] };
-    await readList(kind, id, secUid, hit); // rend la main apres la 1re salve ; la liste continue de grandir
-    if (hit.list.length) keepList(key, hit); // liste vide non gardee : le joueur peut la rendre publique puis Retry
+    const old = hit;
+    try {
+      if (brake[kind].until > Date.now()) throw new Error(FREINE);
+      hit = { t: Date.now(), list: [] };
+      await readList(kind, id, secUid, hit); // rend la main apres la 1re salve ; la liste continue de grandir
+      // liste vide gardee 30 s seulement : le joueur peut la rendre publique puis Retry, mais un Retry en boucle ne sollicite plus TikTok
+      keepList(key, hit.list.length ? hit : { t: Date.now() - LIST_TTL + 30000, list: [] });
+    } catch (e) { if (!old || !old.list.length) throw e; hit = old; } // TikTok bloque ou en panne : son ancienne liste plutot qu'une erreur
   }
   const list = [...hit.list];
   for (let i = list.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [list[i], list[j]] = [list[j], list[i]]; }
@@ -273,8 +309,9 @@ function readList(kind, id, secUid, hit) {
         ? _getUserLikedParams(id, secUid, 30).replace(/cursor=\d+/, "cursor=" + cursor)
         : _getUserRepostsParams(secUid, cursor, 30);
       let d;
-      try { d = await fetchPage(kind === "L" ? "/api/favorite/item_list/" : "/api/repost/item_list/", qs); }
+      try { await turn(page === 0); if (page === 0 && blocked(kind)) throw new Error(FREINE); d = await fetchPage(kind === "L" ? "/api/favorite/item_list/" : "/api/repost/item_list/", qs); }
       catch (e) { why = "refus:" + String(e.message).slice(0, 40); if (page === 0) { clearTimeout(timer); note(kind, 0, 0, 0, why, t0); return answer(e); } break; } // refus TikTok : on garde les pages deja lues
+      if (page === 0 && braking(kind, d.statusCode === undefined)) { clearTimeout(timer); note(kind, 0, 0, 0, "bloque par TikTok", t0); return answer(new Error(FREINE)); }
       // reponse vide en fond : la meme page est redemandee une fois apres la pause, au lieu de couper la liste
       if (bg && d.statusCode === undefined && !retried) { retried = true; page--; continue; }
       raw += (d.itemList || []).length;
@@ -929,15 +966,34 @@ function sendState(req, res) {
   res.writeHead(200, { "content-type": "application/json" });
   res.end(JSON.stringify({ boot: BOOT, nextSlot: slotUse.keys().next().value, slots, playedAt: [...playedAt], lists: fresh }));
 }
+function takeState(s) {
+  if (!s || !Array.isArray(s.slots) || s.slots.length !== SLOTS) return false;
+  s.slots.forEach((v, i) => { slots[i] = v; if (v) slotOf.set(v.id, i); });
+  for (let i = 0; i < SLOTS; i++) touch(((s.nextSlot | 0) + i) % SLOTS); // nextSlot = le plus ancien
+  for (const [id, t] of s.playedAt || []) markPlayed(id, t); // garde la date la plus recente des deux serveurs
+  for (const [k, h] of s.lists || []) keepList(k, h);
+  for (const [k, p] of s.profiles || []) profiles.set(k, p);
+  BOOT = String(s.boot); // meme BOOT : le monde ne recharge pas les joueurs
+  return true;
+}
+// Meme relais sur disque, pour un redemarrage sur la meme machine (mise a jour) : numeros, listes et profils sont repris.
+// Sans lui, tous les joueurs se reinscrivaient d'un coup et TikTok bloquait notre adresse pendant pres d'une heure (16/12, deux fois).
+const RELAY_FILE = PLAYED_FILE.slice(0, PLAYED_FILE.lastIndexOf("/")) + "/relais.json", RELAY_MS = 10 * 60000;
+function saveRelay() {
+  try { fs.writeFileSync(RELAY_FILE, JSON.stringify({ at: Date.now(), boot: BOOT, nextSlot: slotUse.keys().next().value, slots, lists: [...lists], profiles: [...profiles] }), { mode: 0o600 }); }
+  catch (e) { console.error("relais non ecrit :", e.code || e.message); }
+}
+function loadRelay() {
+  let s;
+  try { s = JSON.parse(fs.readFileSync(RELAY_FILE, "utf8")); } catch { return ""; }
+  finally { try { fs.unlinkSync(RELAY_FILE); } catch {} } // une seule fois : un plantage juste apres ne doit pas le relire
+  if (!(Date.now() - s.at < RELAY_MS) || !takeState(s)) return "";
+  return `memoire reprise : ${s.slots.filter(Boolean).length} videos, ${lists.size} listes, ${profiles.size} profils`;
+}
 async function inherit(base) {
   try {
     const { status, data: s } = await axios.get(base + "/state?k=" + STATE_KEY, { timeout: 20000, validateStatus: () => true });
-    if (status !== 200 || !s || !Array.isArray(s.slots) || s.slots.length !== SLOTS) return "aucun etat (http " + status + ")";
-    s.slots.forEach((v, i) => { slots[i] = v; if (v) slotOf.set(v.id, i); });
-    for (let i = 0; i < SLOTS; i++) touch(((s.nextSlot | 0) + i) % SLOTS); // nextSlot = le plus ancien
-    for (const [id, t] of s.playedAt || []) markPlayed(id, t); // garde la date la plus recente des deux serveurs
-    for (const [k, h] of s.lists || []) keepList(k, h);
-    BOOT = String(s.boot); // meme BOOT : le monde ne recharge pas les joueurs
+    if (status !== 200 || !takeState(s)) return "aucun etat (http " + status + ")";
     return `etat repris : ${s.slots.filter(Boolean).length} videos, ${lists.size} listes`;
   } catch (e) { return "pas de relais : " + String(e.message).slice(0, 60); }
 }
@@ -993,7 +1049,7 @@ function diagLine() {
   const age = slotAge === Infinity ? "-" : Math.min(9999, Math.round(slotAge / 60000)) + "min"; slotAge = Infinity;
   server.getConnections((err, socks) => console.log(
     `diag rss=${MO(m.rss)} tas=${MO(m.heapUsed)}/${MO(m.heapTotal)} hors-tas=${MO(m.external)} buffers=${MO(m.arrayBuffers)}` +
-    ` | listes=${lists.size} videos=${items} ~${MO(chars * 2)}Mo lectures=${reading} fond=${bgActive}+${bgQueue.length}attente signeur=${signStats.neufs}neufs/${signStats.relances}relances vides=${signStats.vides} profils=${profiles.size}` +
+    ` | listes=${lists.size} videos=${items} ~${MO(chars * 2)}Mo lectures=${reading} fond=${bgActive}+${bgQueue.length}attente signeur=${signStats.neufs}neufs/${signStats.relances}relances vides=${signStats.vides} rythme=${Math.floor(tokens)}/${BURST} frein=${Object.keys(brake).filter((k) => brake[k].wait).join("") || "-"} profils=${profiles.size}` +
     ` | cache=${vcache.size}v/${MO(vbytes)}Mo envois=${streaming.size} retenues=${heldN}v/${MO(held)}Mo relais=${relays}` +
     ` | conv images=${convStats.images} lourdes=${convStats.lourde} ratees=${convStats.ratees} remplacees=${convStats.remplacees} attente=${convWait.images}+${convWait.lourde} debit=${(dlRate / 1e6).toFixed(1)}Mo/s lenteur=${convSlow.toFixed(2)} numeros=${age}` +
     ` | sockets=${err ? "?" : socks} vues=${playedAt.size} | req/min ${reqs || "-"}`));
@@ -1001,8 +1057,8 @@ function diagLine() {
 if (require.main === module) setInterval(diagLine, 60000).unref();
 
 if (require.main === module) {
-  const base = process.env.INHERIT_FROM || process.env.RENDER_EXTERNAL_URL;
-  (base ? inherit(base) : Promise.resolve("premier demarrage")).then((msg) => {
+  const base = process.env.INHERIT_FROM || process.env.RENDER_EXTERNAL_URL, kept = loadRelay();
+  (!kept && base ? inherit(base) : Promise.resolve(kept || "premier demarrage")).then((msg) => {
     diag.push(new Date().toISOString().slice(11, 19) + " demarrage v" + VER + " : " + msg);
     server.listen(PORT, () => console.log("WhoLiked server on :" + PORT + " (" + msg + ")"));
   });
@@ -1011,4 +1067,4 @@ if (require.main === module) {
 // KEEP_AWAKE=1 dans Render : le serveur se visite lui-meme toutes les 10 min (RENDER_EXTERNAL_URL est fourni par Render).
 if (require.main === module && process.env.KEEP_AWAKE === "1" && process.env.RENDER_EXTERNAL_URL)
   setInterval(() => axios.get(process.env.RENDER_EXTERNAL_URL, { timeout: 10000, validateStatus: () => true }).catch(() => {}), 10 * 60000);
-module.exports = { pick, holdAt, take, slotOf, slotUse, failedAt, jobs, convStats, convert, convOk, listItem, convReady, convClean, convTune, syncPeer, PEERS, fetchList, bgNow: () => [bgActive, bgQueue.length], solveWaf, fetchPage, signWindow, signStats,profile, playedAt, markPlayed, savePlayed, loadSeed, keepList, lists, slots, vcache, server, diagLine, relaysNow: () => relays, keyPiece, KEYS, K_START, K_END, syncPeer };
+module.exports = { turn, saveRelay, loadRelay, brake, boot: () => BOOT, profiles, pick, holdAt, take, slotOf, slotUse, failedAt, jobs, convStats, convert, convOk, listItem, convReady, convClean, convTune, syncPeer, PEERS, fetchList, bgNow: () => [bgActive, bgQueue.length], solveWaf, fetchPage, signWindow, signStats,profile, playedAt, markPlayed, savePlayed, loadSeed, keepList, lists, slots, vcache, server, diagLine, relaysNow: () => relays, keyPiece, KEYS, K_START, K_END, syncPeer };
