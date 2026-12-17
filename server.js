@@ -79,8 +79,7 @@ function markPlayed(id, t = Date.now()) {
 }
 function savePlayed() {
   if (!playedDirty) return;
-  playedDirty = false;
-  try { fs.writeFileSync(PLAYED_FILE + ".tmp", JSON.stringify([...playedAt])); fs.renameSync(PLAYED_FILE + ".tmp", PLAYED_FILE); memState = "OK"; }
+  try { fs.writeFileSync(PLAYED_FILE + ".tmp", JSON.stringify([...playedAt])); fs.renameSync(PLAYED_FILE + ".tmp", PLAYED_FILE); memState = "OK"; playedDirty = false; } // rate : reessaye dans 5 min
   catch (e) { memState = "KO " + (e.code || "?"); console.error("sauvegarde historique impossible :", e.message); }
 }
 // Etat de la memoire sur disque, affiche dans le menu debug du monde (ligne 4 "MEM:") : OK si le dossier est inscriptible
@@ -465,14 +464,18 @@ const CONV_SECS = 36;                  // ce qui peut s'afficher dans une manche
 const PER_CONV = 5;                    // au plus 5 par tirage de 25
 const CONV_KEEP_MS = 3600000, CONV_DISK = 1024 ** 3, DISK_FREE = 1.5 * 1024 ** 3; // gardee 1 h apres sa derniere lecture, 1 Go en tout
 const CONV_QUEUE = { images: 4, lourde: 1 }; // en attente au plus, en plus de celle en cours (une file pour chaque)
-const tune = { wait: 35000, live: 18000, kill: 60000 }; // attente au plus : joueur seul (prechargement) / partie deja a l'ecran / ffmpeg
+const tune = { wait: 35000, live: 18000, kill: 60000, net: 2e6 }; // attente au plus : joueur seul (prechargement) / partie deja a l'ecran / ffmpeg ; net : octets/s pour le 720p
 const convTune = (o) => Object.assign(tune, o); // tests
 const convStats = { images: 0, lourde: 0, ratees: 0, remplacees: 0 }, convWait = { images: 0, lourde: 0 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Mesures glissantes, pour ne proposer que les lourdes pretes a temps : le serveur s'adapte seul a sa connexion et a son processeur.
 let dlRate = 2.5e6, convSlow = 1;      // octets/s recus de TikTok ; temps reel / temps prevu
 const learn = (old, x) => old * 0.9 + x * 0.1;
-const WORK_RATE = 1.6;                 // secondes de 1080p converties par seconde (Ryzen 3 3200G, mesure le 16/12)
+const WORK_RATE = 1.6;                 // secondes de 1080p converties par seconde en 540p a 60 images/s (Ryzen 3 3200G ; meme cout que l'ancien 720p a 30)
+// Une originale a 30 images/s reste a 30, en 720p ; tout le reste, et le moindre doute, part a 60 (demande du 17/12). A 60 : 720p si la
+// connexion et le processeur suivent, sinon 540p, meme poids et meme calcul qu'un 720p a 30. Le 720p a 60 demande 1,7 fois plus de calcul.
+const HD_COST = 1.7;
+const heavyDim = (v) => dlRate >= tune.net && v.work * HD_COST / WORK_RATE * convSlow <= 24 ? 720 : 540;
 
 let ffmpegOk = false;
 const convReady = new Promise((done) => {
@@ -512,16 +515,16 @@ async function runJob(j, v) {
   try {
     const f = fs.statfsSync(CONV_DIR); if (f.bavail * f.bsize < DISK_FREE) throw new Error("disque presque plein");
     fs.mkdirSync(dir, { recursive: true });
-    await (v.conv === "images" ? convImages : convHeavy)(v, dir, signal);
+    await (v.conv === "images" ? convImages : convHeavy)(v, dir, signal, j);
     j.size = fs.statSync(dir + "/out.mp4").size; fs.renameSync(dir + "/out.mp4", j.file);
     j.state = "ok"; j.used = Date.now(); convStats[v.conv]++;
-    console.log(`conversion ${v.conv} : ${((Date.now() - t) / 1000).toFixed(1)} s, ${(j.size / 1e6).toFixed(1)} Mo`);
+    console.log(`conversion ${v.conv}${j.fmt ? " " + j.fmt : ""} : ${((Date.now() - t) / 1000).toFixed(1)} s, ${(j.size / 1e6).toFixed(1)} Mo`);
   } catch (e) {
     j.state = "ko"; convStats.ratees++;
     console.error(`conversion ${v.conv} ratee apres ${((Date.now() - t) / 1000).toFixed(1)} s :`, String(e.message).replace(/https?:\S+/g, "#").slice(0, 160));
   }
   clearTimeout(late);
-  if (v.conv === "lourde" && (j.state === "ok" || signal.aborted)) convSlow = learn(convSlow, Math.min(5, (Date.now() - t) / 1000 / Math.max(1, v.bytes / dlRate, v.work / WORK_RATE)));
+  if (v.conv === "lourde" && (j.state === "ok" || signal.aborted)) convSlow = learn(convSlow, Math.min(5, (Date.now() - t) / 1000 / Math.max(1, v.bytes / dlRate, v.work * (j.hd60 ? HD_COST : 1) / WORK_RATE)));
   stop.abort(); // telechargement coupe en route : ffmpeg ne doit pas rester a attendre la suite
   fs.rm(dir, { recursive: true, force: true, maxRetries: 3 }, () => {});
 }
@@ -552,17 +555,36 @@ function ffmpeg(args, signal, stdin) {
 const X264 = ["-c:v", "libx264", "-preset", "superfast", "-crf", "24", "-maxrate", "3M", "-bufsize", "6M", "-threads", "2", "-movflags", "+faststart"];
 const WL = ["-protocol_whitelist", "file,pipe"];
 
-// Video lourde -> 720p, 30 images/s, ~3 Mb/s, son d'origine. Convertie pendant le telechargement quand c'est possible.
-async function convHeavy(v, dir, signal) {
+// L'originale est-elle a 30 images/s ? Lu dans l'index du fichier (moov). Index illisible ou incomplet, cadence qui varie : non.
+function is30(b) {
+  try {
+    const moov = mp4Box(b.subarray(b.indexOf("moov") - 4), "moov");
+    for (let tr = mp4Box(moov, "trak"); tr; tr = mp4Box(moov, "trak", tr.next)) {
+      const mdia = mp4Box(tr, "mdia"), mdhd = mp4Box(mdia, "mdhd");
+      if (mp4Box(mdia, "hdlr").toString("latin1", 8, 12) !== "vide") continue;
+      const scale = mdhd.readUInt32BE(mdhd[0] ? 20 : 12), stts = mp4Box(mp4Box(mp4Box(mdia, "minf"), "stbl"), "stts");
+      let n = 0, time = 0, fast = 0; // fast : images affichees moins de 1/45 s
+      for (let i = 0; i < stts.readUInt32BE(4); i++) { const c = stts.readUInt32BE(8 + i * 8), d = stts.readUInt32BE(12 + i * 8); n += c; time += c * d; if (d * 45 < scale) fast += c; }
+      const fps = n * scale / time;
+      return fps > 29 && fps < 31 && fast < n / 50;
+    }
+  } catch {}
+  return false;
+}
+
+// Video lourde -> 30 ou 60 images/s (is30), 720p (~3 Mb/s a 30, ~4,5 a 60) ou 540p (~3 Mb/s) selon heavyDim, son d'origine. Convertie pendant le telechargement quand c'est possible.
+async function convHeavy(v, dir, signal, j) {
   const { link, ck, ua } = await videoLink(v);
   const r = await axios.get(link, { responseType: "stream", signal, validateStatus: () => true, headers: { "user-agent": ua, cookie: ck, referer: "https://www.tiktok.com/" } });
   if (r.status !== 200 || !/video|octet/.test(r.headers["content-type"] || "")) { r.data.destroy(); throw new Error("pas servable (" + r.status + ")"); }
   const run = (input, info) => {
     // HDR (PQ ou HLG) : sans cette etape, l'image sort grise
     const i = info.indexOf("colrnclx"), hdr = i >= 0 && i + 12 <= info.length && [16, 18].includes(info.readUInt16BE(i + 10));
-    const vf = "fps=30,scale='if(gt(iw,ih),-2,min(720,iw))':'if(gt(iw,ih),min(720,ih),-2)':flags=fast_bilinear"
-      + (hdr ? ",zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv" : "") + ",format=yuv420p";
-    return ffmpeg([...WL, "-f", "mov", "-i", input, "-map", "0:v:0", "-map", "0:a:0?", "-t", String(CONV_SECS), "-vf", vf, ...X264, "-c:a", "copy", dir + "/out.mp4"], signal, input === "pipe:0");
+    const fps = is30(info) ? 30 : 60, dim = fps === 30 ? 720 : hdr ? 540 : heavyDim(v); // HDR a 60 : la conversion des couleurs prend 2 fois plus longtemps en 720p a 60 (15 s au lieu de 8)
+    j.hd60 = dim === 720 && fps === 60; j.fmt = dim + "p" + fps;
+    const vf = `scale='if(gt(iw,ih),-2,min(${dim},iw))':'if(gt(iw,ih),min(${dim},ih),-2)':flags=fast_bilinear`
+      + (hdr ? ",zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv" : "") + ",format=yuv420p,fps=" + fps; // fps en dernier : une originale a 25 n'est redimensionnee qu'une fois par image
+    return ffmpeg([...WL, "-f", "mov", "-i", input, "-map", "0:v:0", "-map", "0:a:0?", "-t", String(CONV_SECS), "-vf", vf, ...X264, ...(j.hd60 ? ["-maxrate", "4500k", "-bufsize", "9M"] : []), "-c:a", "copy", dir + "/out.mp4"], signal, input === "pipe:0");
   };
   const write = (w, c) => new Promise((ok) => { // false : ffmpeg a tout ce qu'il lui faut (36 s), inutile de continuer a telecharger
     if (w.destroyed || w.closed) return ok(false);
@@ -578,6 +600,7 @@ async function convHeavy(v, dir, signal) {
       const h = Buffer.concat(head);
       // L'index (moov) est parfois apres les images (mdat) : il faut alors le fichier complet avant de commencer
       const m = h.indexOf("moov"), d = h.indexOf("mdat");
+      if (m >= 4 && (d < 0 || m < d) && n < 4e6 && n < m - 4 + h.readUInt32BE(m - 4)) continue; // index entier, pour is30
       if (m >= 0 && (d < 0 || m < d)) { ff = run("pipe:0", h); out = ff.stdin; } else { out = fs.createWriteStream(dir + "/src"); out.on("error", () => {}); } // disque plein : fichier incomplet, ffmpeg echoue
       if (!(await write(out, h))) break;
     } else if (!(await write(out, c))) break;
@@ -637,6 +660,8 @@ async function settle(slot, v, ip, res) {
     if (left <= 0) break;
     await Promise.race([j.done, sleep(Math.min(left, 500))]);
   }
+  const now = slots[slot];
+  if (now && now.id !== v.id) return now; // deja remplacee pour un autre joueur : meme si la conversion finit a l'instant, tous voient la meme (#3)
   if (j.state === "ok") j.used = Date.now();
   if (j.state === "ok" || res.destroyed || !v.alt) return v;
   if (slots[slot] && slots[slot].id === v.id) { // le 1er qui renonce remplace, les autres suivent
@@ -674,11 +699,13 @@ function getVideo(slot, v) {
       headers: { "user-agent": ua, cookie: ck, referer: "https://www.tiktok.com/" },
     });
     const total = +r.headers["content-length"] || 0;
-    if (r.status === 200 && total > VIDEO_MAX) { // trop grosse : les prochaines demandes partent directement en relais, avec ce lien
+    if (r.status === 200 && total > VIDEO_MAX && /video|octet/.test(r.headers["content-type"] || "")) { // trop grosse : les prochaines demandes partent directement en relais, avec ce lien
       if (tooBig.size >= 500) tooBig.clear(); // shortcut: oubli en bloc, au pire une verification de plus chez TikTok par video
       tooBig.set(v.play, { link, ck, ua });
+      r.data.destroy(); if (vcache.get(slot) === entry) dropVideo(slot);
+      return false; // relayee : ce n'est pas un echec
     }
-    if (r.status !== 200 || !/video|octet/.test(r.headers["content-type"] || "") || !total || total > VIDEO_MAX) {
+    if (r.status !== 200 || !/video|octet/.test(r.headers["content-type"] || "") || !total) {
       r.data.destroy(); throw new Error(`pas servable (${r.status}, ${total} o)`);
     }
     entry.buf = Buffer.allocUnsafe(total); entry.size = total; account();
@@ -811,6 +838,7 @@ async function video(slot, req, res) {
       h["content-range"] = `bytes ${start}-${end}/${size}`;
       h["content-length"] = end - start + 1; res.writeHead(206, h);
     } else { h["content-length"] = size; res.writeHead(200, h); }
+    if (req.method === "HEAD") return res.end(); // sans ca, l'arret a 42 s faisait attendre la reponse 60 s
     if (await sendRange(entry, res, start, end)) markPlayed(v.id); // notee vue seulement si elle est bien partie (avant : des la demande, meme en cas d'echec)
     else res.destroy(); // coupure TikTok en route : le lecteur reessaiera
     return;
@@ -827,10 +855,17 @@ async function video(slot, req, res) {
   });
   clearTimeout(wait);
   if (res.destroyed) return up.data.destroy(); // parti pendant l'attente
-  if ([200, 206, 404, 410].includes(up.status)) markPlayed(v.id); // envoyee, ou retiree de TikTok (sinon elle serait retiree au sort sans arret)
+  if (up.status === 404 || up.status === 410) markPlayed(v.id); // retiree de TikTok : sinon elle serait retiree au sort sans arret
+  if (up.status >= 400 || /text|json/.test(up.headers["content-type"] || "")) { // page d'erreur : jamais envoyee comme une video (#4)
+    up.data.destroy();
+    res.writeHead(up.status >= 400 ? up.status : 502, up.status === 416 && up.headers["content-range"] ? { "content-range": up.headers["content-range"] } : {});
+    return res.end();
+  }
   const h = { "content-type": "video/mp4", "accept-ranges": "bytes" };
   for (const k of ["content-length", "content-range"]) if (up.headers[k]) h[k] = up.headers[k];
   res.writeHead(up.status, h);
+  if (req.method === "HEAD") { up.data.destroy(); return res.end(); }
+  markPlayed(v.id);
   relays++;
   let done = false; const stop = () => { if (done) return; done = true; relays--; up.data.destroy(); };
   res.on("close", stop); up.data.on("end", stop); up.data.on("error", stop); // joueur parti : on arrete aussi le telechargement TikTok
@@ -940,6 +975,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { "content-type": "text/plain" }); res.end("WhoLiked server OK\n" + BOOT + "\nVER:" + VER + "\nMEM:" + memState + " " + playedAt.size + "\n" + diag.join("\n") + "\n"); // BOOT change a chaque redemarrage -> le monde recharge les joueurs
   } catch (e) {
     console.error(e.message);
+    if (kind === "v") { if (res.headersSent) return res.destroy(); res.writeHead(502); return res.end(); } // pas de texte a la place d'une video (#4)
     if (!res.headersSent) res.writeHead(200);
     res.end("ERROR\n" + String(e.message).slice(0, 900) + "\n"); // le monde ne lit que la 1re ligne
   }
@@ -964,12 +1000,20 @@ function sendState(req, res) {
   }
   const fresh = [...lists].filter(([, h]) => Date.now() - h.t < 30 * 60000);
   res.writeHead(200, { "content-type": "application/json" });
-  res.end(JSON.stringify({ boot: BOOT, nextSlot: slotUse.keys().next().value, slots, playedAt: [...playedAt], lists: fresh }));
+  res.end(JSON.stringify({ boot: BOOT, nextSlot: slotUse.keys().next().value, slotUse: [...slotUse], slots, playedAt: [...playedAt], lists: fresh }));
+}
+// Ordre exact de recyclage des numeros (proposition de goobitydop, #5). Avec le seul nextSlot, un numero ancien mais reutilise
+// juste avant le redemarrage etait recycle parmi les premiers, en pleine partie.
+function restoreSlotUse(order, nextSlot) {
+  const usage = (e) => Array.isArray(e) && Number.isInteger(e[0]) && e[0] >= 0 && e[0] < SLOTS && Number.isSafeInteger(e[1]) && e[1] >= 0;
+  if (Array.isArray(order) && order.length === SLOTS && order.every(usage) && new Map(order).size === SLOTS) {
+    slotUse.clear(); for (const [i, t] of order) slotUse.set(i, t);
+  } else for (let i = 0; i < SLOTS; i++) touch(((nextSlot > 0 ? nextSlot | 0 : 0) + i) % SLOTS); // ancien serveur : nextSlot = le plus ancien
 }
 function takeState(s) {
   if (!s || !Array.isArray(s.slots) || s.slots.length !== SLOTS) return false;
   s.slots.forEach((v, i) => { slots[i] = v; if (v) slotOf.set(v.id, i); });
-  for (let i = 0; i < SLOTS; i++) touch(((s.nextSlot | 0) + i) % SLOTS); // nextSlot = le plus ancien
+  restoreSlotUse(s.slotUse, s.nextSlot);
   for (const [id, t] of s.playedAt || []) markPlayed(id, t); // garde la date la plus recente des deux serveurs
   for (const [k, h] of s.lists || []) keepList(k, h);
   for (const [k, p] of s.profiles || []) profiles.set(k, p);
@@ -980,7 +1024,7 @@ function takeState(s) {
 // Sans lui, tous les joueurs se reinscrivaient d'un coup et TikTok bloquait notre adresse pendant pres d'une heure (16/12, deux fois).
 const RELAY_FILE = PLAYED_FILE.slice(0, PLAYED_FILE.lastIndexOf("/")) + "/relais.json", RELAY_MS = 10 * 60000;
 function saveRelay() {
-  try { fs.writeFileSync(RELAY_FILE, JSON.stringify({ at: Date.now(), boot: BOOT, nextSlot: slotUse.keys().next().value, slots, lists: [...lists], profiles: [...profiles] }), { mode: 0o600 }); }
+  try { fs.writeFileSync(RELAY_FILE, JSON.stringify({ at: Date.now(), boot: BOOT, nextSlot: slotUse.keys().next().value, slotUse: [...slotUse], slots, lists: [...lists], profiles: [...profiles] }), { mode: 0o600 }); }
   catch (e) { console.error("relais non ecrit :", e.code || e.message); }
 }
 function loadRelay() {
@@ -1067,4 +1111,4 @@ if (require.main === module) {
 // KEEP_AWAKE=1 dans Render : le serveur se visite lui-meme toutes les 10 min (RENDER_EXTERNAL_URL est fourni par Render).
 if (require.main === module && process.env.KEEP_AWAKE === "1" && process.env.RENDER_EXTERNAL_URL)
   setInterval(() => axios.get(process.env.RENDER_EXTERNAL_URL, { timeout: 10000, validateStatus: () => true }).catch(() => {}), 10 * 60000);
-module.exports = { turn, saveRelay, loadRelay, brake, boot: () => BOOT, profiles, pick, holdAt, take, slotOf, slotUse, failedAt, jobs, convStats, convert, convOk, listItem, convReady, convClean, convTune, syncPeer, PEERS, fetchList, bgNow: () => [bgActive, bgQueue.length], solveWaf, fetchPage, signWindow, signStats,profile, playedAt, markPlayed, savePlayed, loadSeed, keepList, lists, slots, vcache, server, diagLine, relaysNow: () => relays, keyPiece, KEYS, K_START, K_END, syncPeer };
+module.exports = { inherit, turn, saveRelay, loadRelay, brake, boot: () => BOOT, profiles, pick, holdAt, take, slotOf, slotUse, failedAt, jobs, convStats, convert, convOk, listItem, convReady, convClean, convTune, syncPeer, PEERS, fetchList, bgNow: () => [bgActive, bgQueue.length], solveWaf, fetchPage, signWindow, signStats,profile, playedAt, markPlayed, savePlayed, loadSeed, keepList, lists, slots, vcache, server, diagLine, relaysNow: () => relays, keyPiece, KEYS, K_START, K_END, syncPeer };
