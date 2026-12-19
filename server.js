@@ -108,6 +108,26 @@ function loadSeed() {
 if (require.main === module) { loadSeed(); setInterval(loadSeed, 30000).unref(); }
 // Une video en echec n'est pas "vue", mais on ne la repropose pas avant 1 h (sinon elle reviendrait a chaque partie).
 const FAIL_MS = 3600000, failedAt = new Map();
+// Videos que TikTok ne rend plus (supprimee, compte prive, refusee ici, sans lien). La nuit du 18/12, 10 d'entre elles ont ete
+// redemandees chez TikTok chaque seconde pendant 2 a 3 min. Les codes 10101 et 100004 sont passagers : l'essai suivant marche.
+const DEAD = [10204, 10216, 10222, 10231], deadAt = new Map();
+const isDead = (v) => Date.now() - (deadAt.get(v.id) || 0) < FAIL_MS;
+function dead(v, why) {
+  if (deadAt.size >= 5000) deadAt.clear();
+  deadAt.set(v.id, Date.now()); failedAt.set(v.id, Date.now());
+  return new Error("illisible chez TikTok (" + why + ")");
+}
+// Une autre video de la meme liste prend ce numero pour tout le monde : la manche reste juste. Jamais vue et sans numero de preference.
+// 3 remplacantes au plus par numero : si TikTok se met a tout refuser, on ne lui redemande pas toute la liste.
+function replaceDead(slot, v) {
+  const n = (v.sub || 0) + 1, hit = lists.get(v.from), rank = (o) => (held(o) ? 2 : 0) + (recent(o) ? 1 : 0);
+  const ok = n > 3 || !hit ? [] : hit.list.filter((o) => !o.conv && o.id !== v.id && !(Date.now() - (failedAt.get(o.id) || 0) < FAIL_MS));
+  if (!ok.length) return null;
+  const alt = { ...ok.reduce((a, b) => (rank(b) < rank(a) ? b : a)), sub: n };
+  slots[slot] = alt; slotOf.delete(v.id); convStats.mortes++;
+  if (!held(alt)) slotOf.set(alt.id, slot);
+  return alt;
+}
 const recent = (v) => Date.now() - (playedAt.get(v.id) || 0) < NO_REPEAT_MS || Date.now() - (failedAt.get(v.id) || 0) < FAIL_MS;
 
 // Signatures TikTok : la bibliotheque monte 2 faux navigateurs (jsdom) neufs par page puis les jette : ~34 ms de CPU par page
@@ -317,7 +337,7 @@ function readList(kind, id, secUid, hit) {
       for (const v of d.itemList || []) {
         const it = seenIds.has(v.id) ? null : listItem(v, kind === "R");
         if (!it) continue;
-        seenIds.add(v.id);
+        seenIds.add(v.id); it.from = kind + id; // sa liste : replaceDead y prend une remplacante
         if (it.conv) nc[it.conv]++;
         if (!it.conv || ffmpegOk) hit.list.push(it);
       }
@@ -446,12 +466,14 @@ function dropVideo(slot) { const e = vcache.get(slot); if (e) { e.dropped = true
 async function videoLink(v) {
   if (!v.viaPage) return { link: v.play, ck: COOKIE, ua: UA };
   const { it, ck } = await pageItem(v);
-  return { link: (pick(it.video) || { play: it.video.playAddr }).play, ck, ua: PAGE_UA };
+  const link = (pick(it.video) || { play: it.video.playAddr }).play;
+  if (!link) throw dead(v, "sans lien");
+  return { link, ck, ua: PAGE_UA };
 }
 // Publication lue sur sa page, et les cookies qui donnent acces a ses fichiers
 async function pageItem(v) {
   const { d, setc } = await tiktokPage(`/@${v.author}/video/${v.id}`, "webapp.video-detail");
-  if (!d.itemInfo || !d.itemInfo.itemStruct) { if (d.statusCode === 10204) markPlayed(v.id); throw new Error("illisible chez TikTok (" + d.statusCode + ")"); } // 10204 : supprimee ou privee, inutile de la reproposer
+  if (!d.itemInfo || !d.itemInfo.itemStruct) { if (d.statusCode === 10204) markPlayed(v.id); throw DEAD.includes(d.statusCode) ? dead(v, d.statusCode) : new Error("illisible chez TikTok (" + d.statusCode + ")"); } // 10204 : supprimee ou privee, inutile de la reproposer
   return { it: d.itemInfo.itemStruct, ck: COOKIE + (setc.length ? "; " + setc.join("; ") : "") };
 }
 
@@ -466,7 +488,7 @@ const CONV_KEEP_MS = 3600000, CONV_DISK = 1024 ** 3, DISK_FREE = 1.5 * 1024 ** 3
 const CONV_QUEUE = { images: 4, lourde: 1 }; // en attente au plus, en plus de celle en cours (une file pour chaque)
 const tune = { wait: 35000, live: 18000, kill: 60000, net: 2e6 }; // attente au plus : joueur seul (prechargement) / partie deja a l'ecran / ffmpeg ; net : octets/s pour le 720p
 const convTune = (o) => Object.assign(tune, o); // tests
-const convStats = { images: 0, lourde: 0, ratees: 0, remplacees: 0 }, convWait = { images: 0, lourde: 0 };
+const convStats = { images: 0, lourde: 0, ratees: 0, remplacees: 0, mortes: 0 }, convWait = { images: 0, lourde: 0 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Mesures glissantes, pour ne proposer que les lourdes pretes a temps : le serveur s'adapte seul a sa connexion et a son processeur.
 let dlRate = 2.5e6, convSlow = 1;      // octets/s recus de TikTok ; temps reel / temps prevu
@@ -818,6 +840,7 @@ async function video(slot, req, res) {
   let v = slots[slot];
   if (!v) { res.writeHead(404); return res.end(); }
   touch(slot); // numero en cours d'utilisation : recycle en dernier
+  if (isDead(v) && !(v = replaceDead(slot, v))) { res.writeHead(404); return res.end(); } // rien a mettre a la place, et TikTok n'est plus redemande
   if (v.conv) v = await settle(slot, v, clientIp(req), res);
   const cached = vcache.get(slot);
   const full = !v.conv && !(cached && cached.play === v.play) && process.memoryUsage().arrayBuffers > MEM_VIDEOS_MAX;
@@ -826,6 +849,7 @@ async function video(slot, req, res) {
   // Joueur parti pendant l'attente de TikTok : son depart est deja passe, l'envoi l'attendrait pour toujours en gardant la video
   // en memoire (108 envois fantomes pour 8 connexions le matin du 15/12).
   if (res.destroyed) return;
+  if (!ready && isDead(v)) return video(slot, req, res); // on vient de l'apprendre : meme demande, avec sa remplacante
   if (ready) {
     const size = entry.size;
     const h = { "content-type": "video/mp4", "accept-ranges": "bytes" };
@@ -1095,7 +1119,7 @@ function diagLine() {
     `diag rss=${MO(m.rss)} tas=${MO(m.heapUsed)}/${MO(m.heapTotal)} hors-tas=${MO(m.external)} buffers=${MO(m.arrayBuffers)}` +
     ` | listes=${lists.size} videos=${items} ~${MO(chars * 2)}Mo lectures=${reading} fond=${bgActive}+${bgQueue.length}attente signeur=${signStats.neufs}neufs/${signStats.relances}relances vides=${signStats.vides} rythme=${Math.floor(tokens)}/${BURST} frein=${Object.keys(brake).filter((k) => brake[k].wait).join("") || "-"} profils=${profiles.size}` +
     ` | cache=${vcache.size}v/${MO(vbytes)}Mo envois=${streaming.size} retenues=${heldN}v/${MO(held)}Mo relais=${relays}` +
-    ` | conv images=${convStats.images} lourdes=${convStats.lourde} ratees=${convStats.ratees} remplacees=${convStats.remplacees} attente=${convWait.images}+${convWait.lourde} debit=${(dlRate / 1e6).toFixed(1)}Mo/s lenteur=${convSlow.toFixed(2)} numeros=${age}` +
+    ` | conv images=${convStats.images} lourdes=${convStats.lourde} ratees=${convStats.ratees} remplacees=${convStats.remplacees} mortes=${convStats.mortes} attente=${convWait.images}+${convWait.lourde} debit=${(dlRate / 1e6).toFixed(1)}Mo/s lenteur=${convSlow.toFixed(2)} numeros=${age}` +
     ` | sockets=${err ? "?" : socks} vues=${playedAt.size} | req/min ${reqs || "-"}`));
 }
 if (require.main === module) setInterval(diagLine, 60000).unref();
