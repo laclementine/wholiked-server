@@ -62,7 +62,8 @@ const take = (v, max = SLOTS) => { // max : nombre de liens que le monde du joue
 };
 // Videos lues recemment (toutes instances) : evitees pendant NO_REPEAT_MS dans les nouveaux tirages.
 const NO_REPEAT_MS = 30 * 86400000; // 30 j : jamais vues d'abord, puis les plus anciennement vues (ne bloque jamais)
-const PLAYED_MAX = 200000;           // ~7 Mo sur disque au maximum
+const PLAYED_MAX = 500000;           // ~19 Mo sur disque au maximum, ~15 jours (200000 atteint le 20/12 : 8 jours seulement)
+const SYNC_MAX = 200000;             // copie envoyee aux autres serveurs : ~7,6 Mo, ils ont 15 s pour la recevoir et la fusionnent avec la leur
 const playedAt = new Map(); // id TikTok -> date de lecture, dans l'ordre des lectures (la plus ancienne en tete)
 // Sauvegarde sur disque : l'historique survit aux mises a jour et redemarrages.
 // StateDirectory=wholiked dans le service systemd -> /var/lib/wholiked ; sinon a cote de server.js.
@@ -1020,7 +1021,7 @@ function sendState(req, res) {
   if (!want.length || k.length !== want.length || !crypto.timingSafeEqual(k, want)) { res.writeHead(404); return res.end(); }
   if (since) { // synchro entre les deux serveurs : seulement les videos vues depuis "since"
     res.writeHead(200, { "content-type": "application/json" });
-    return res.end(JSON.stringify({ playedAt: [...playedAt].filter(([, t]) => t > since) }));
+    return res.end(JSON.stringify({ playedAt: [...playedAt].filter(([, t]) => t > since).slice(-SYNC_MAX) }));
   }
   const fresh = [...lists].filter(([, h]) => Date.now() - h.t < 30 * 60000);
   res.writeHead(200, { "content-type": "application/json" });
