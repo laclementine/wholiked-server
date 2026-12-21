@@ -966,11 +966,48 @@ function keyPiece(ip, n) { // renvoie le pseudo a charger (fin), "" pour un morc
   return "";
 }
 
+// Annonce de l'admin, tapée dans le panneau du monde : /a/<code> [chrono] <texte>, ou /a/<code> stop.
+// Chrono : 10 (minutes), 90s, 2h, 1h30. Tous les joueurs la reçoivent dans la réponse au ping (ligne "ANN:<secondes restantes>|<texte>").
+// Le dépôt est public : seule l'empreinte du code est ici, et le code n'est jamais écrit dans les journaux.
+const ANN_HASH = Buffer.from("ba443e439819b4916c05e51bae81d60bf9260c08f6ce0d89dee94e5315a489fa", "hex");
+const ANN_FILE = PLAYED_FILE.slice(0, PLAYED_FILE.lastIndexOf("/")) + "/annonce.json"; // survit aux redémarrages
+const ANN_TAIL_MS = 5 * 60000, ANN_MAX_MS = 48 * 3600000; // le chrono reste à 0 pendant 5 min, puis l'annonce disparaît
+let ann = null; // { text, end } ; end = 0 : pas de chrono, l'annonce reste jusqu'au "stop"
+try { ann = JSON.parse(fs.readFileSync(ANN_FILE, "utf8")); } catch {}
+function annLine(now = Date.now()) {
+  if (!ann || (ann.end && now > ann.end + ANN_TAIL_MS)) return "";
+  return "ANN:" + (ann.end ? Math.ceil((ann.end - now) / 1000) : "") + "|" + ann.text;
+}
+function chronoMs(w) {
+  const m = /^(?:(\d+)h)?(?:(\d+)(?:min|m|(?=$)))?(?:(\d+)s)?$/i.exec(w); // nombre seul = minutes
+  return m ? Math.min(ANN_MAX_MS, ((+m[1] || 0) * 3600 + (+m[2] || 0) * 60 + (+m[3] || 0)) * 1000) : -1;
+}
+function announce(raw, now = Date.now()) {
+  const words = raw.trim().split(/\s+/), code = words.shift() || "";
+  if (!crypto.timingSafeEqual(crypto.createHash("sha256").update(code).digest(), ANN_HASH)) return "ANNERR\nCode refusé\n";
+  if (words.length === 1 && words[0].toLowerCase() === "stop") ann = null;
+  else {
+    const ms = words.length ? chronoMs(words[0]) : -1;
+    if (ms >= 0) words.shift();
+    const text = words.join(" ").replace(/[<\r\n]/g, (c) => (c === "<" ? "‹" : " ")).slice(0, 140); // "<" casserait l'affichage du monde
+    if (!text && ms <= 0) return "ANNERR\nMessage vide\n";
+    ann = { text, end: ms > 0 ? now + ms : 0 };
+  }
+  try { fs.writeFileSync(ANN_FILE, JSON.stringify(ann), { mode: 0o600 }); } catch (e) { console.error("annonce non sauvegardée :", e.code); }
+  return "ANNOK\n" + annLine(now) + "\n";
+}
+
 const server = http.createServer(async (req, res) => {
   let path; try { path = decodeURIComponent(req.url.split("?")[0]); } catch { path = req.url.split("?")[0]; }
   const [, kind, arg] = path.split("/");
-  console.log(new Date().toISOString(), req.method, kind, arg);
+  console.log(new Date().toISOString(), req.method, kind, kind === "a" ? "(annonce)" : arg); // jamais le code
   countReq(req, kind);
+  if (kind === "a") {
+    if (tooMany(req, "autre")) { res.writeHead(429, { "retry-after": "30" }); return res.end(); }
+    let raw; try { raw = decodeURIComponent(req.url.slice(3)); } catch { raw = ""; } // "?" fait partie du texte
+    res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+    return res.end(raw ? announce(raw) : "ANNERR\nAdresse abîmée\n");
+  }
   try {
     const asked = kind === "v" || kind === "state" || kind === "warm" || kind === "ping" || kind === "k" || !kind ? null : pseudoOf(path); // /ping = racine (anciennes versions du monde)
     const keyN = kind === "k" && /^\d+$/.test(arg) && +arg <= K_END ? +arg : -1;
@@ -997,7 +1034,7 @@ const server = http.createServer(async (req, res) => {
     if (kind === "v" && /^\d+$/.test(arg) && +arg < SLOTS) return await video(+arg, req, res);
     if (kind === "state") return sendState(req, res);
     if (kind === "warm") return sendWarm(req, res);
-    res.writeHead(200, { "content-type": "text/plain" }); res.end("WhoLiked server OK\n" + BOOT + "\nVER:" + VER + "\nMEM:" + memState + " " + playedAt.size + "\n" + diag.join("\n") + "\n"); // BOOT change a chaque redemarrage -> le monde recharge les joueurs
+    res.writeHead(200, { "content-type": "text/plain" }); res.end("WhoLiked server OK\n" + BOOT + "\nVER:" + VER + "\nMEM:" + memState + " " + playedAt.size + "\n" + diag.join("\n") + "\n" + (annLine() && annLine() + "\n")); // BOOT change a chaque redemarrage -> le monde recharge les joueurs
   } catch (e) {
     console.error(e.message);
     if (kind === "v") { if (res.headersSent) return res.destroy(); res.writeHead(502); return res.end(); } // pas de texte a la place d'une video (#4)
@@ -1136,4 +1173,4 @@ if (require.main === module) {
 // KEEP_AWAKE=1 dans Render : le serveur se visite lui-meme toutes les 10 min (RENDER_EXTERNAL_URL est fourni par Render).
 if (require.main === module && process.env.KEEP_AWAKE === "1" && process.env.RENDER_EXTERNAL_URL)
   setInterval(() => axios.get(process.env.RENDER_EXTERNAL_URL, { timeout: 10000, validateStatus: () => true }).catch(() => {}), 10 * 60000);
-module.exports = { inherit, turn, saveRelay, loadRelay, brake, boot: () => BOOT, profiles, pick, holdAt, take, slotOf, slotUse, failedAt, jobs, convStats, convert, convOk, listItem, convReady, convClean, convTune, syncPeer, PEERS, fetchList, bgNow: () => [bgActive, bgQueue.length], solveWaf, fetchPage, signWindow, signStats,profile, playedAt, markPlayed, savePlayed, loadSeed, keepList, lists, slots, vcache, server, diagLine, relaysNow: () => relays, keyPiece, KEYS, K_START, K_END, syncPeer };
+module.exports = { announce, annLine, inherit, turn, saveRelay, loadRelay, brake, boot: () => BOOT, profiles, pick, holdAt, take, slotOf, slotUse, failedAt, jobs, convStats, convert, convOk, listItem, convReady, convClean, convTune, syncPeer, PEERS, fetchList, bgNow: () => [bgActive, bgQueue.length], solveWaf, fetchPage, signWindow, signStats,profile, playedAt, markPlayed, savePlayed, loadSeed, keepList, lists, slots, vcache, server, diagLine, relaysNow: () => relays, keyPiece, KEYS, K_START, K_END, syncPeer };
