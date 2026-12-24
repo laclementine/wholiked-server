@@ -10,15 +10,13 @@ const { spawn } = require("child_process");
 const axios = require("axios");
 // connexions TLS reutilisees vers TikTok : evite une poignee de main par requete
 axios.defaults.httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64 });
+// Nouvel essai : connexion neuve. Quand le reseau du serveur bascule (cle Wi-Fi / CPL), celles gardees ci-dessus ne repondent plus jamais.
+const freshAgent = new https.Agent({ keepAlive: false });
 const { TiktokService } = require("@tobyg74/tiktok-api-dl/lib/services/tiktokService");
 const { _getUserLikedParams, _getUserRepostsParams } = require("@tobyg74/tiktok-api-dl/lib/constants/params");
 
 const PORT = +process.env.PORT || 8787;
 const SLOTS = +process.env.SLOTS || 16384; // doit egaler le nombre d'URL /v/N pre-cuites dans le monde
-// Les instances ouvertes avant le monde du 16/12/2026 n'ont que 4096 liens : elles ne recoivent que des numeros en dessous.
-// Le nouveau monde se reconnait a ses liens : /u//pseudo (deux barres) et /k/<n>?w ; les anciens serveurs les comprennent aussi.
-const OLD_SLOTS = Math.min(4096, SLOTS);
-const isNewWorld = (url) => url.startsWith("/u//") || /^\/k\/\d+\?w$/.test(url);
 // Videos tirees au hasard par liste et par joueur : 25, pour une partie de 50 manches a 2 joueurs. Avec 40, les 4096 numeros
 // faisaient un tour complet en 2 a 5 min la nuit (inscriptions des 14 et 15/12 rejouees) : des numeros d'une partie en cours
 // passaient a la video d'un autre joueur (~18 % des manches d'une partie de 8 min ; 0 % avec 25 et le recyclage ci-dessous).
@@ -40,7 +38,7 @@ function gitCommit() {
     catch { const l = fs.readFileSync(__dirname + "/.git/packed-refs", "utf8").split("\n").find((x) => x.endsWith(" " + ref)); return l ? l.split(" ")[0] : ""; }
   } catch { return ""; }
 }
-const VER = (process.env.RENDER_GIT_COMMIT || gitCommit() || "local").slice(0, 12);
+const VER = (gitCommit() || "local").slice(0, 12);
 const slots = new Array(SLOTS).fill(null); // slot -> { id, author, play }
 const slotUse = new Map(); // numero -> derniere utilisation, du plus ancien au plus recent : le plus ancien est recycle en premier
 for (let i = 0; i < SLOTS; i++) slotUse.set(i, 0);
@@ -50,11 +48,10 @@ let slotAge = Infinity; // diagnostic : plus jeune numero recycle depuis la dern
 // l'historique "deja passee" du monde, tenu par numero de slot, la reconnait.
 const slotOf = new Map(); // id TikTok -> slot
 const held = (v) => { const s = slots[slotOf.get(v.id)]; return !!s && s.id === v.id; };
-const take = (v, max = SLOTS) => { // max : nombre de liens que le monde du joueur connait
+const take = (v) => {
   const old = slotOf.get(v.id);
-  if (old !== undefined && old < max && slots[old] && slots[old].id === v.id) { slots[old] = v; touch(old); return old; }
-  let s, used;
-  for ([s, used] of slotUse) if (s < max) break; // le plus ancien ; s'arrete au 1er tour pour le nouveau monde
+  if (old !== undefined && slots[old] && slots[old].id === v.id) { slots[old] = v; touch(old); return old; }
+  const [s, used] = slotUse.entries().next().value; // le plus ancien
   slotAge = Math.min(slotAge, Date.now() - used); touch(s);
   if (slots[s] && slotOf.get(slots[s].id) === s) slotOf.delete(slots[s].id);
   slots[s] = v; slotOf.set(v.id, s);
@@ -181,7 +178,7 @@ async function fetchPage(path, qs, retry = true) {
 
 // Jusqu'a MAX_FETCH videos page par page (30 par page), puis PER_LIST tirees au hasard :
 // chaque inscription donne un autre tirage, et pas seulement les plus recentes.
-// Depuis Render, TikTok repond lentement (~10-15 s par page) et les pages se suivent (curseur = date) :
+// Les pages se suivent (curseur = date) :
 // on repond au joueur apres FIRST_MS avec ce qu'on a, et la suite se charge en fond dans la meme liste.
 // Le monde redemande un tirage a chaque fin de partie : il pioche alors dans la liste complete.
 // Liste gardee 2 h : un joueur qui se re-inscrit (Retry, nouvelle partie) repond tout de suite avec un nouveau tirage.
@@ -310,7 +307,10 @@ let reading = 0; // listes en cours de lecture chez TikTok (diagnostic)
 const BG_READS = 6;
 let bgActive = 0, bgPauseUntil = 0; const bgQueue = [];
 const bgAcquire = () => bgActive < BG_READS ? (bgActive++, Promise.resolve()) : new Promise((r) => bgQueue.push(r));
-function bgRelease() { const next = bgQueue.shift(); if (next) next(); else bgActive--; }
+function bgRelease() { const next = bgQueue.pop(); if (next) next(); else bgActive--; } // le dernier arrive d'abord : les plus anciens sont souvent partis
+// Videos a lire par liste : moins quand d'autres joueurs attendent. La nuit du 23/12, a 200 pour tous, 340 listes attendaient et la moitie
+// etait lue pour un joueur deja parti (87 min d'attente ; moins de 3 min pour 95 % des joueurs avec ces paliers, nuit rejouee).
+const enough = () => (bgQueue.length > 20 ? 50 : bgQueue.length ? 100 : MAX_FETCH);
 function readList(kind, id, secUid, hit) {
   const seenIds = new Set(), nc = { images: 0, lourde: 0 };
   let cursor = 0, raw = 0, page = 0, why = "max", answered = false, ok, ko, firstAt = 0;
@@ -321,7 +321,7 @@ function readList(kind, id, secUid, hit) {
   const timer = setTimeout(() => { if (hit.list.length) answer(); }, FIRST_MS);
   (async () => {
     let retried = false;
-    for (; page < 16 && seenIds.size < MAX_FETCH; page++) { // ~1 video sur 6 n'a pas de lien lisible : ~8 pages pour en avoir 200
+    for (; page < 16 && seenIds.size < enough(); page++) { // ~1 video sur 6 n'a pas de lien lisible : ~8 pages pour en avoir 200
       if (answered && !bg) { await bgAcquire(); bg = true; tBg = Date.now(); } // joueur deja servi : la suite attend son tour
       if (bg && bgPauseUntil > Date.now()) await new Promise((r) => setTimeout(r, bgPauseUntil - Date.now())); // TikTok freine
       if (Date.now() - (bg ? tBg : t0) >= BG_MAX_MS) { why = "temps"; break; }
@@ -342,7 +342,7 @@ function readList(kind, id, secUid, hit) {
         if (it.conv) nc[it.conv]++;
         if (!it.conv || ffmpegOk) hit.list.push(it);
       }
-      if (Date.now() - t0 >= FIRST_MS && hit.list.length) answer();
+      if ((tokens < KEEP || Date.now() - t0 >= FIRST_MS) && hit.list.length) answer(); // serveur charge : la suite attendrait, autant repondre tout de suite
       if (!d.hasMore || !(d.itemList || []).length || !d.cursor) {
         why = `fin(hasMore=${!!d.hasMore},n=${(d.itemList || []).length},status=${d.statusCode})`;
         page++; break;
@@ -358,7 +358,7 @@ function readList(kind, id, secUid, hit) {
   return ready;
 }
 
-// Page profil avec le cookie (sans cookie, TikTok bloque les IP de serveurs cloud comme Render).
+// Page profil avec le cookie (sans lui, TikTok bloque certaines adresses).
 const PAGE_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 // Pare-feu SlardarWAF : <p id="cs" class="BASE64(JSON)"> contient v.a / v.c (prefixe et empreinte sha256).
 // Il faut trouver i tel que sha256(prefixe + i) = empreinte, puis renvoyer le JSON avec d = base64(i)
@@ -387,10 +387,10 @@ function solveWaf(html) {
 
 const profiles = new Map(); // pseudo -> { id, secUid, uniqueId } : ne change pas, evite de re-solliciter TikTok
 // Page web TikTok (profil ou video) avec gestion du pare-feu : renvoie { d: donnees de la page, setc: cookies poses }.
-async function tiktokPage(path, scope) {
+async function tiktokPage(path, scope, net) { // net : delai et connexion imposes par getVideo
   const get = (extra) => axios.get("https://www.tiktok.com" + path, {
     timeout: 15000, maxRedirects: 0, validateStatus: () => true,
-    headers: { "user-agent": PAGE_UA, cookie: COOKIE + extra, "accept-language": "en-US,en;q=0.9" },
+    headers: { "user-agent": PAGE_UA, cookie: COOKIE + extra, "accept-language": "en-US,en;q=0.9" }, ...net,
   });
   const parse = (data) => {
     const m = /<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/.exec(data);
@@ -417,20 +417,20 @@ async function profile(pseudo) {
   const { d } = await tiktokPage("/@" + pseudo, "webapp.user-detail");
   if (d.statusCode === 10221 || d.statusCode === 10202 || !d.userInfo) return null; // pseudo inexistant
   const u = d.userInfo.user, p = { id: u.id, secUid: u.secUid, uniqueId: u.uniqueId };
-  if (profiles.size > 5000) profiles.clear();
+  if (profiles.size >= 20000) profiles.delete(profiles.keys().next().value); // le plus ancien seulement : tout oublier faisait refuser tout le monde (NEW_MAX)
   profiles.set(key, p);
   return p;
 }
 
 // Deux demandes simultanees du meme pseudo (double clic, Retry) partagent le meme travail.
 const inflight = new Map();
-function userOnce(pseudo, max) {
-  const k = pseudo.toLowerCase() + "/" + max;
-  if (!inflight.has(k)) inflight.set(k, user(pseudo, max).finally(() => inflight.delete(k)));
+function userOnce(pseudo) {
+  const k = pseudo.toLowerCase();
+  if (!inflight.has(k)) inflight.set(k, user(pseudo).finally(() => inflight.delete(k)));
   return inflight.get(k);
 }
 
-async function user(pseudo, max) {
+async function user(pseudo) {
   const p = await profile(pseudo); // une erreur ici -> "ERROR" (Retry), pas "pseudo introuvable"
   if (!p) return "NOTFOUND\n";
   const { id: uid, secUid, uniqueId } = p;
@@ -441,39 +441,36 @@ async function user(pseudo, max) {
     fetchList("R", uid, secUid).catch(() => []),
   ]);
   const out = ["OK", uniqueId, `L:${likes.length ? "OK" : "PRIVATE"}`, `F:${reposts.length ? "OK" : "NONE"}`];
-  for (const v of likes) out.push(`L|${take(v, max)}|${v.author}`);
-  for (const v of reposts) out.push(`F|${take(v, max)}|${v.author}`);
+  for (const v of likes) out.push(`L|${take(v)}|${v.author}`);
+  for (const v of reposts) out.push(`F|${take(v)}|${v.author}`);
   out.push(`N|${likes.total || 0}|${reposts.total || 0}`); // totaux charges ; ignore par les anciennes versions du monde
   return out.join("\n") + "\n";
 }
 
 // Videos gardees en memoire : les joueurs d'une instance demandent la meme video au meme moment.
-// Un seul telechargement chez TikTok, puis envoi depuis la memoire (Range gere ici). Plus vieilles jetees au-dela de 150 Mo.
-// 64 Mo : les videos de plusieurs minutes depassent 40 Mo (mesure : 44 Mo) et etaient relayees a chaque requete.
-const CACHE_MAX = 150 * 1024 * 1024, VIDEO_MAX = 64 * 1024 * 1024;
+// Un seul telechargement chez TikTok, puis envoi depuis la memoire (Range gere ici). Les plus vieilles sont jetees au-dela de 300 Mo
+// (150 Mo jusqu'au 24/12 : 29 % des telechargements de la nuit etaient des videos jetees une minute plus tot ; 3 % avec 300 Mo).
+// VIDEO_MAX : au-dela, seule la partie visible est gardee, jamais la suite (videos de 327 Mo vues la nuit du 12/12).
+const CACHE_MAX = 300 * 1024 * 1024, VIDEO_MAX = 64 * 1024 * 1024;
 // Envoi progressif : le lecteur recoit les premiers octets des qu'ils arrivent de TikTok (avant : il attendait le
-// telechargement complet, 5 a 15 s de plus sur la 1re video). Le fichier complet reste en memoire pour les autres joueurs.
+// telechargement complet, 5 a 15 s de plus sur la 1re video). Tout reste en memoire pour les autres joueurs.
 const vcache = new Map(); // slot -> entree (voir getVideo)
-// Videos trop grosses pour la memoire (jusqu'a 327 Mo vues la nuit du 12/12) : avant, chaque demande du lecteur refaisait
-// une verification chez TikTok avant le relais (45 fois pour la meme video). Lien de lecture TikTok -> lien a relayer
-// (pour une republication, celui de la page de la video : le lien de la liste est refuse par TikTok).
-const tooBig = new Map();
 let vbytes = 0;
 // Garde-fou : les videos sorties du cache mais encore en envoi restent en memoire (2,5 Go au plantage du 15/12). Au-dela de 1,5 Go
-// de videos en memoire, les nouvelles sont relayees directement (presque rien en memoire) au lieu d'etre chargees en entier.
+// de videos en memoire, on n'en charge plus de nouvelle : ce joueur reessaie, au lieu d'un plantage pour tous.
 const MEM_VIDEOS_MAX = 1536 * 1024 * 1024;
-function dropVideo(slot) { const e = vcache.get(slot); if (e) { e.dropped = true; vbytes -= e.size; vcache.delete(slot); } }
+function dropVideo(slot) { const e = vcache.get(slot); if (e) { e.dropped = true; vbytes -= e.buf.length; vcache.delete(slot); } }
 // Lien a lire chez TikTok. Republication : le lien de la liste est refuse par TikTok (verifie), celui de la page marche.
-async function videoLink(v) {
+async function videoLink(v, net) {
   if (!v.viaPage) return { link: v.play, ck: COOKIE, ua: UA };
-  const { it, ck } = await pageItem(v);
+  const { it, ck } = await pageItem(v, net);
   const link = (pick(it.video) || { play: it.video.playAddr }).play;
   if (!link) throw dead(v, "sans lien");
   return { link, ck, ua: PAGE_UA };
 }
 // Publication lue sur sa page, et les cookies qui donnent acces a ses fichiers
-async function pageItem(v) {
-  const { d, setc } = await tiktokPage(`/@${v.author}/video/${v.id}`, "webapp.video-detail");
+async function pageItem(v, net) {
+  const { d, setc } = await tiktokPage(`/@${v.author}/video/${v.id}`, "webapp.video-detail", net);
   if (!d.itemInfo || !d.itemInfo.itemStruct) { if (d.statusCode === 10204) markPlayed(v.id); throw DEAD.includes(d.statusCode) ? dead(v, d.statusCode) : new Error("illisible chez TikTok (" + d.statusCode + ")"); } // 10204 : supprimee ou privee, inutile de la reproposer
   return { it: d.itemInfo.itemStruct, ck: COOKIE + (setc.length ? "; " + setc.join("; ") : "") };
 }
@@ -487,7 +484,9 @@ const CONV_SECS = 36;                  // ce qui peut s'afficher dans une manche
 const PER_CONV = 5;                    // au plus 5 par tirage de 25
 const CONV_KEEP_MS = 3600000, CONV_DISK = 1024 ** 3, DISK_FREE = 1.5 * 1024 ** 3; // gardee 1 h apres sa derniere lecture, 1 Go en tout
 const CONV_QUEUE = { images: 4, lourde: 1 }; // en attente au plus, en plus de celle en cours (une file pour chaque)
-const tune = { wait: 35000, live: 18000, kill: 60000, net: 2e6 }; // attente au plus : joueur seul (prechargement) / partie deja a l'ecran / ffmpeg ; net : octets/s pour le 720p
+const tune = { wait: 35000, live: 18000, kill: 60000, net: 2e6, mute: 10000, hold: 80000 }; // attente au plus : joueur seul (prechargement) / partie deja a l'ecran / ffmpeg ; net : octets/s pour le 720p
+// mute : silence de TikTok avant un nouvel essai (il repond d'habitude en 0,1 s). hold : duree d'une connexion avant d'envoyer la suite de la partie
+// visible ; l'hote garde la sienne 62 s (28 s de prechargement + la manche), et a 60 s il recevait tout le fichier pour rien.
 const convTune = (o) => Object.assign(tune, o); // tests
 const convStats = { images: 0, lourde: 0, ratees: 0, remplacees: 0, mortes: 0 }, convWait = { images: 0, lourde: 0 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -694,68 +693,100 @@ async function settle(slot, v, ip, res) {
   }
   return slots[slot];
 }
+let reprises = 0; // telechargements repris apres une coupure (diagnostic)
+// Une video = un seul telechargement pour tous. Il s'arrete a la fin de la partie visible (cutAt) et reprend ou il en etait si TikTok coupe
+// ou se tait ; avant le 24/12, la coupure touchait tous les joueurs qui la regardaient, et chacun relancait sa propre demande.
 function getVideo(slot, v) {
   const e = vcache.get(slot);
   if (e && e.play === v.play && !e.failed) { vcache.delete(slot); vcache.set(slot, e); return e; } // plus recent en dernier
   dropVideo(slot); // slot reattribue a une autre video, ou echec precedent
-  // buf : memoire de la taille annoncee ; got : octets deja recus ; wake() reveille les envois en attente
-  const entry = { play: v.play, size: 0, buf: null, got: 0, done: false, failed: false, waiters: [] };
+  // size : taille du fichier ; buf : ce qu'on en garde ; got : octets recus ; goal : ou s'arreter ; wake() reveille les envois en attente
+  const entry = { play: v.play, size: 0, buf: Buffer.alloc(0), got: 0, goal: Infinity, loading: false, failed: false, waiters: [] };
   entry.wake = () => { const w = entry.waiters; entry.waiters = []; w.forEach((f) => f()); };
   entry.more = () => new Promise((r) => entry.waiters.push(r));
-  // Sortie du cache pendant son chargement : elle n'y compte plus. Avant, elle restait comptee pour toujours ; la nuit du
-  // 14/12 le compteur est monte a 2,8 Go pour 5 videos, le cache se vidait a chaque demande, tout etait retelecharge -> plantage.
-  const account = () => {
-    if (vcache.get(slot) === entry) vbytes += entry.size;
-    for (const [k, o] of vcache) { if (vbytes <= CACHE_MAX) break; if (k !== slot && o.size) dropVideo(k); } // size 0 = en chargement : rien a liberer
+  let first, src = null; entry.ready = new Promise((r) => (first = r)); // true : l'envoi peut commencer ; false : echec
+  const stop = () => Math.min(entry.goal, entry.size);
+  // Memoire de la video, comptee seulement tant qu'elle est dans le cache. Avant, une video sortie du cache pendant son chargement restait
+  // comptee pour toujours ; la nuit du 14/12 le compteur est monte a 2,8 Go pour 5 videos, tout etait retelecharge -> plantage.
+  const keep = (b) => {
+    if (vcache.get(slot) === entry) vbytes += b.length - entry.buf.length;
+    entry.buf = b;
+    for (const [k, o] of vcache) { if (vbytes <= CACHE_MAX) break; if (k !== slot && o.buf.length) dropVideo(k); }
   };
-  entry.ready = (async () => { // resolu quand la taille est connue (ou echec)
-    if (v.conv) { // deja complete sur le disque
-      const j = convert(v); await j.done;
-      if (j.state !== "ok") throw new Error("conversion ratee");
-      j.used = Date.now(); entry.buf = await fs.promises.readFile(j.file);
-      entry.size = entry.got = entry.buf.length; entry.done = true; account();
-      return true;
-    }
-    const { link, ck, ua } = await videoLink(v);
-    const r = await axios.get(link, {
-      responseType: "stream", timeout: 30000, validateStatus: () => true,
-      headers: { "user-agent": ua, cookie: ck, referer: "https://www.tiktok.com/" },
-    });
-    const total = +r.headers["content-length"] || 0;
-    if (r.status === 200 && total > VIDEO_MAX && /video|octet/.test(r.headers["content-type"] || "")) { // trop grosse : les prochaines demandes partent directement en relais, avec ce lien
-      if (tooBig.size >= 500) tooBig.clear(); // shortcut: oubli en bloc, au pire une verification de plus chez TikTok par video
-      tooBig.set(v.play, { link, ck, ua });
-      r.data.destroy(); if (vcache.get(slot) === entry) dropVideo(slot);
-      return false; // relayee : ce n'est pas un echec
-    }
-    if (r.status !== 200 || !/video|octet/.test(r.headers["content-type"] || "") || !total) {
-      r.data.destroy(); throw new Error(`pas servable (${r.status}, ${total} o)`);
-    }
-    entry.buf = Buffer.allocUnsafe(total); entry.size = total; account();
-    const t0 = Date.now();
-    // TikTok qui se tait en plein envoi : sans ce delai, la video et les joueurs qui l'attendent restaient en memoire pour toujours
-    let idle; const arm = () => { clearTimeout(idle); idle = setTimeout(() => r.data.destroy(new Error("TikTok muet 30 s")), 30000); };
+  async function part(again) { // une demande a TikTok, a partir de got
+    const ac = new AbortController(), net = { signal: ac.signal, ...(again ? { httpsAgent: freshAgent } : {}) }, from = entry.got;
+    let r, timer, silent; const arm = () => { clearTimeout(timer); timer = setTimeout(() => { silent = new Error("TikTok muet"); ac.abort(); if (r) r.data.destroy(silent); }, tune.mute); };
     arm();
-    r.data.on("data", (c) => { arm(); const n = Math.min(c.length, total - entry.got); c.copy(entry.buf, entry.got, 0, n); entry.got += n; entry.wake(); });
-    r.data.on("end", () => { clearTimeout(idle); entry.done = entry.got === total; if (entry.done && total > 2e6) dlRate = learn(dlRate, total / Math.max(1, Date.now() - t0) * 1000); if (!entry.done) fail("coupee a " + entry.got); entry.wake(); });
-    r.data.on("error", (err) => { clearTimeout(idle); fail(err.message); });
-    return true;
-  })().catch((err) => { fail(err.message); return false; });
+    try {
+      src = src || await videoLink(v, net);
+      arm();
+      r = await axios.get(src.link, {
+        ...net, responseType: "stream", validateStatus: () => true,
+        headers: { "user-agent": src.ua, cookie: src.ck, referer: "https://www.tiktok.com/", ...(from ? { range: `bytes=${from}-` } : {}) },
+      });
+      if (r.status === 404 || r.status === 410) { markPlayed(v.id); throw dead(v, r.status); } // retiree de TikTok : sinon elle serait retiree au sort sans arret
+      const size = +(/\/(\d+)$/.exec(r.headers["content-range"] || "") || [0, r.headers["content-length"]])[1] || 0;
+      if ((r.status !== 200 && r.status !== 206) || !/video|octet/.test(r.headers["content-type"] || "") || !size || (entry.size && size !== entry.size)) throw new Error(`pas servable (${r.status}, ${size} o)`);
+      let skip = r.status === 200 ? from : 0; // reprise ignoree : tout est renvoye depuis le debut
+      if (!entry.size) { entry.size = size; keep(Buffer.allocUnsafe(Math.min(size, 1 << 18))); if (size <= VIDEO_MAX) first(true); }
+      const t0 = Date.now();
+      for await (let c of r.data) {
+        arm();
+        if (skip) { const k = Math.min(skip, c.length); skip -= k; c = c.subarray(k); }
+        c = c.subarray(0, stop() - entry.got);
+        if (entry.got + c.length > entry.buf.length) {
+          const n = entry.goal < Infinity ? stop() : Math.min(entry.size, Math.max(entry.got + c.length, 2 * entry.buf.length));
+          if (n > VIDEO_MAX) throw dead(v, "trop grosse");
+          const b = Buffer.allocUnsafe(n); entry.buf.copy(b, 0, 0, entry.got); keep(b);
+        }
+        c.copy(entry.buf, entry.got); entry.got += c.length;
+        if (entry.goal === Infinity && (holdAt(entry), entry.hold)) { // index lu : on sait ou s'arreter
+          entry.goal = Math.min(entry.hold, entry.size);
+          if (entry.goal > VIDEO_MAX) throw dead(v, "trop grosse"); // index a la fin : une autre video prend sa place
+          first(true);
+        }
+        entry.wake();
+        if (entry.goal < entry.size && entry.got >= entry.goal) break; // coupe la connexion a TikTok
+      }
+      if (entry.got < stop()) throw new Error("coupee a " + entry.got);
+      if (entry.got - from > 2e6) dlRate = learn(dlRate, (entry.got - from) / Math.max(1, Date.now() - t0) * 1000);
+    } catch (e) { throw silent || e; } finally { clearTimeout(timer); if (r) r.data.destroy(); }
+  }
+  async function load() { // jusqu'a goal. On renonce apres 2 refus ou silences de suite, ou 15 s d'erreurs reseau (elles ont un code)
+    entry.loading = true;
+    for (let n = 0, since = Date.now(), again = false; !entry.size || entry.got < stop(); again = true) {
+      const from = entry.got;
+      try { await part(again); } catch (e) {
+        if (entry.got > from) { n = 0; since = Date.now(); }
+        if (isDead(v) || (n && !e.code) || Date.now() - since > 1.5 * tune.mute) { fail(e.message); break; }
+        if (entry.got) reprises++; else src = null; // rien recu : une republication relit sa page, pour un lien neuf
+        await sleep(Math.min(500 * 2 ** n++, 4000));
+      }
+    }
+    entry.loading = false;
+  }
+  entry.rest = () => { if (entry.goal < entry.size) { entry.goal = entry.size; if (!entry.loading) load(); } }; // un joueur a besoin de la suite
   function fail(msg) {
-    if (entry.failed) return;
     if (failedAt.size >= 5000) failedAt.clear();
     failedAt.set(v.id, Date.now());
     console.error("video", slot, String(msg).slice(0, 120));
     entry.failed = true; if (vcache.get(slot) === entry) dropVideo(slot); // le prochain essai retelechargera
-    entry.wake();
+    first(false); entry.wake();
   }
   vcache.set(slot, entry);
+  if (v.conv) (async () => { // deja complete sur le disque
+    const j = convert(v); await j.done;
+    if (j.state !== "ok") throw new Error("conversion ratee");
+    j.used = Date.now(); keep(await fs.promises.readFile(j.file));
+    entry.size = entry.got = entry.goal = entry.buf.length; first(true);
+  })().catch((err) => fail(err.message));
+  else load();
   return entry;
 }
 
 // Une manche montre 34 s de video et le lecteur telechargeait le fichier entier : 41 % du volume pour rien (150 videos mesurees).
-// On s'arrete d'envoyer apres SHOWN_SECS de video ; la suite ne part que si la connexion est encore ouverte HOLD_MS plus tard.
-const SHOWN_SECS = 42, HOLD_MS = 60000;
+// On s'arrete de telecharger et d'envoyer apres SHOWN_SECS de video ; la suite ne part que si la connexion dure plus de tune.hold.
+const SHOWN_SECS = 42;
 function mp4Box(b, type, from = 0) { // contenu de la 1re boite MP4 de ce type ; next : position de la suivante
   for (let p = from; p + 8 <= b.length;) {
     const n = b.readUInt32BE(p); if (n < 8) return null;
@@ -794,7 +825,7 @@ function holdAt(entry) {
     const moov = mp4Box(b, "moov");
     if (moov) return (entry.hold = cutAt(moov));
   } catch { return (entry.hold = Infinity); }
-  if (entry.done || b.indexOf("mdat", 0, "latin1") >= 0) entry.hold = Infinity; // index a la fin du fichier : tout envoyer
+  if (entry.got === entry.size || b.indexOf("mdat", 0, "latin1") >= 0) entry.hold = Infinity; // index a la fin du fichier : tout envoyer
   return Infinity;
 }
 const until = (res, ev, ms) => new Promise((ok) => { // attend cet evenement, le depart du joueur, ou ms
@@ -805,15 +836,16 @@ const until = (res, ev, ms) => new Promise((ok) => { // attend cet evenement, le
 const streaming = new Set(); // envois en cours (diagnostic : une video retenue par un envoi bloque reste en memoire)
 async function sendRange(entry, res, start, end) {
   let pos = start, closed = false;
-  const t0 = Date.now();
+  const t0 = Date.now(), huge = entry.size > VIDEO_MAX; // huge : jamais la suite, on attend le depart du joueur
   streaming.add(res); res.wlEntry = entry;
   res.on("close", () => { closed = true; streaming.delete(res); entry.wake(); });
   while (pos <= end && !closed) {
-    const hold = holdAt(entry), wait = t0 + HOLD_MS - Date.now();
-    if (pos === hold && wait > 0) { await until(res, "close", wait); continue; }
+    const hold = holdAt(entry), wait = huge ? 1e9 : t0 + tune.hold - Date.now();
+    if (wait > 0 && (pos === hold || (huge && pos > hold))) { await until(res, "close", wait); continue; }
     const upto = Math.min(entry.got, end + 1, pos < hold && wait > 0 ? hold : Infinity);
     if (upto > pos) { const ok = res.write(entry.buf.subarray(pos, upto)); pos = upto; if (!ok) await new Promise((r) => { const f = () => { res.off("drain", f); res.off("close", f); r(); }; res.on("drain", f); res.on("close", f); }); continue; }
     if (entry.failed) { streaming.delete(res); return false; }
+    if (pos >= entry.goal) entry.rest();
     await entry.more();
   }
   streaming.delete(res);
@@ -834,7 +866,6 @@ function sendWarm(req, res) {
   res.end(WARM.subarray(start, end + 1));
 }
 
-let relays = 0; // relais directs en cours (videos trop grosses pour la memoire)
 async function video(slot, req, res) {
   // joueur qui ne lit plus rien pendant 90 s (connexion decrochee sans fermeture) : on coupe, la video est liberee
   res.setTimeout(90000, () => res.destroy());
@@ -844,13 +875,11 @@ async function video(slot, req, res) {
   if (isDead(v) && !(v = replaceDead(slot, v))) { res.writeHead(404); return res.end(); } // rien a mettre a la place, et TikTok n'est plus redemande
   if (v.conv) v = await settle(slot, v, clientIp(req), res);
   const cached = vcache.get(slot);
-  const full = !v.conv && !(cached && cached.play === v.play) && process.memoryUsage().arrayBuffers > MEM_VIDEOS_MAX;
-  const entry = tooBig.has(v.play) || full ? null : getVideo(slot, v);
-  const ready = entry && (await entry.ready);
+  if (!v.conv && !(cached && cached.play === v.play) && process.memoryUsage().arrayBuffers > MEM_VIDEOS_MAX) { res.writeHead(503); return res.end(); }
+  const entry = getVideo(slot, v), ready = await entry.ready;
   // Joueur parti pendant l'attente de TikTok : son depart est deja passe, l'envoi l'attendrait pour toujours en gardant la video
   // en memoire (108 envois fantomes pour 8 connexions le matin du 15/12).
   if (res.destroyed) return;
-  if (!ready && isDead(v)) return video(slot, req, res); // on vient de l'apprendre : meme demande, avec sa remplacante
   if (ready) {
     const size = entry.size;
     const h = { "content-type": "video/mp4", "accept-ranges": "bytes" };
@@ -868,44 +897,10 @@ async function video(slot, req, res) {
     else res.destroy(); // coupure TikTok en route : le lecteur reessaiera
     return;
   }
-  if (v.conv) { res.writeHead(404); return res.end(); } // ratee et sans remplacante
-  // trop grosse ou echec du cache : relais direct comme avant
-  const src = tooBig.get(v.play) || (full ? await videoLink(v) : { link: v.play, ck: COOKIE, ua: UA });
-  // delai sur la reponse seulement : le timeout d'axios est une inactivite de la connexion, et quand le lecteur lit
-  // lentement (pause du relais) il coupait la video en plein milieu
-  const ac = new AbortController(), wait = setTimeout(() => ac.abort(), 20000);
-  const up = await axios.get(src.link, {
-    responseType: "stream", signal: ac.signal, validateStatus: () => true,
-    headers: { "user-agent": src.ua, cookie: src.ck, referer: "https://www.tiktok.com/", ...(req.headers.range ? { range: req.headers.range } : {}) },
-  });
-  clearTimeout(wait);
-  if (res.destroyed) return up.data.destroy(); // parti pendant l'attente
-  if (up.status === 404 || up.status === 410) markPlayed(v.id); // retiree de TikTok : sinon elle serait retiree au sort sans arret
-  if (up.status >= 400 || /text|json/.test(up.headers["content-type"] || "")) { // page d'erreur : jamais envoyee comme une video (#4)
-    up.data.destroy();
-    res.writeHead(up.status >= 400 ? up.status : 502, up.status === 416 && up.headers["content-range"] ? { "content-range": up.headers["content-range"] } : {});
-    return res.end();
-  }
-  const h = { "content-type": "video/mp4", "accept-ranges": "bytes" };
-  for (const k of ["content-length", "content-range"]) if (up.headers[k]) h[k] = up.headers[k];
-  res.writeHead(up.status, h);
-  if (req.method === "HEAD") { up.data.destroy(); return res.end(); }
-  markPlayed(v.id);
-  relays++;
-  let done = false; const stop = () => { if (done) return; done = true; relays--; up.data.destroy(); };
-  res.on("close", stop); up.data.on("end", stop); up.data.on("error", stop); // joueur parti : on arrete aussi le telechargement TikTok
-  // meme arret apres la partie visible (une video de 54 min partait en entier vers chaque joueur)
-  const t0 = Date.now(); let pos = +(/^bytes=(\d+)/.exec(req.headers.range || "") || [0, 0])[1], head = pos ? null : { buf: Buffer.alloc(0), got: 0 };
-  try {
-    for await (const c of up.data) {
-      const from = pos; pos += c.length;
-      if (head) { head.buf = Buffer.concat([head.buf, c]); head.got = head.buf.length; holdAt(head); if (head.hold || head.got > 16e6) { src.hold = head.hold; head = null; } }
-      if (!res.write(c)) await until(res, "drain");
-      const wait = t0 + HOLD_MS - Date.now();
-      if (from < src.hold && pos >= src.hold && wait > 0) await until(res, "close", wait);
-    }
-    res.end();
-  } catch { res.destroy(); } // coupure TikTok ou joueur parti
+  // Morte chez TikTok, ou conversion ratee : meme demande, avec une autre video de sa liste, la meme pour tous. Sinon le joueur reessaiera.
+  const now = slots[slot];
+  if (isDead(v) || (v.conv && ((now && now.id !== v.id) || replaceDead(slot, v)))) return video(slot, req, res);
+  res.writeHead(v.conv ? 404 : 502); res.end(); // jamais une page d'erreur a la place d'une video (#4)
 }
 
 // pseudo demande, meme si le joueur a abime le lien dans VRChat : /u/x, /x, /u//x, /u/@x, /u/x/ -> "x" ; sinon null
@@ -920,7 +915,7 @@ function pseudoOf(path) {
 
 // Limite anti-abus : demandes par adresse et par minute (un joueur reste tres en dessous),
 // plus un plafond global de nouveaux pseudos lus chez TikTok, qui protege le compte robot meme contre beaucoup d'adresses.
-// Derriere Tailscale Funnel ou Render, la vraie adresse est la derniere de x-forwarded-for (le relais remplace celle envoyee par le client).
+// Derriere Tailscale Funnel, la vraie adresse est la derniere de x-forwarded-for (le relais remplace celle envoyee par le client).
 // Le port 8787 ne doit donc pas etre joignable directement (pare-feu), sinon l'en-tete serait falsifiable.
 const LIMITS = { u: 10, v: 600, autre: 120 };
 let hits = new Map(), hitsMin = 0;
@@ -936,7 +931,7 @@ function tooMany(req, kind) {
   hits.set(kind + ip, n);
   return n > LIMITS[kind];
 }
-const NEW_MAX = 60, NEW_WIN = 10 * 60000;
+const NEW_MAX = 150, NEW_WIN = 10 * 60000;
 let newAt = [];
 function newPseudoOk() {
   const now = Date.now();
@@ -1026,10 +1021,10 @@ const server = http.createServer(async (req, res) => {
     if (kind === "u" || asked || typed) {
       const pseudo = asked || typed || "";
       if (!/^[\w.]{2,24}$/.test(pseudo)) { res.writeHead(200); return res.end("NOTFOUND\n"); }
-      const k = pseudo.toLowerCase(), max = isNewWorld(req.url) ? SLOTS : OLD_SLOTS;
-      if (!profiles.has(k) && !inflight.has(k + "/" + max) && !newPseudoOk()) { res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }); return res.end("ERROR\nServeur tres demande : reessaie dans quelques minutes\n"); }
+      const k = pseudo.toLowerCase();
+      if (!profiles.has(k) && !inflight.has(k) && !newPseudoOk()) { res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }); return res.end("ERROR\nServeur tres demande : reessaie dans quelques minutes\n"); }
       res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
-      return res.end(await userOnce(pseudo, max));
+      return res.end(await userOnce(pseudo));
     }
     if (kind === "v" && /^\d+$/.test(arg) && +arg < SLOTS) return await video(+arg, req, res);
     if (kind === "state") return sendState(req, res);
@@ -1042,27 +1037,15 @@ const server = http.createServer(async (req, res) => {
     res.end("ERROR\n" + String(e.message).slice(0, 900) + "\n"); // le monde ne lit que la 1re ligne
   }
 });
-// Passage de relais lors d'une mise a jour : pendant un deploiement, Render demarre le nouveau serveur
-// alors que l'ancien repond encore a l'adresse publique. Le nouveau lui demande son etat (numeros de videos,
-// historique "deja vues", listes chargees) : les parties en cours continuent sans coupure.
-// Cle derivee du cookie (meme valeur sur les deux serveurs, jamais affichee) : personne d'autre ne lit /state.
-const STATE_KEY = crypto.createHash("sha256").update("wholiked-relais:" + COOKIE).digest("hex").slice(0, 32);
-// Les deux serveurs ont des cookies TikTok differents : la synchro "deja vues" utilise sa propre cle,
-// SYNC_KEY (meme valeur dans /etc/wholiked/env des deux serveurs, 16 car. minimum). Sans elle, pas de synchro.
+// Synchro de l'historique "deja vues" entre nos serveurs, et copie de secours lue par la surveillance de l'hote.
+// SYNC_KEY : meme valeur dans /etc/wholiked/env de chaque serveur, 16 caracteres minimum. Sans elle, pas de synchro.
 const SYNC_KEY = (process.env.SYNC_KEY || "").trim().length >= 16 ? process.env.SYNC_KEY.trim() : "";
 function sendState(req, res) {
-  const q = new URL(req.url, "http://x").searchParams;
-  const since = +q.get("played") || 0;
-  const k = Buffer.from(q.get("k") || "");
-  const want = Buffer.from(since ? SYNC_KEY : STATE_KEY);
-  if (!want.length || k.length !== want.length || !crypto.timingSafeEqual(k, want)) { res.writeHead(404); return res.end(); }
-  if (since) { // synchro entre les deux serveurs : seulement les videos vues depuis "since"
-    res.writeHead(200, { "content-type": "application/json" });
-    return res.end(JSON.stringify({ playedAt: [...playedAt].filter(([, t]) => t > since).slice(-SYNC_MAX) }));
-  }
-  const fresh = [...lists].filter(([, h]) => Date.now() - h.t < 30 * 60000);
+  const q = new URL(req.url, "http://x").searchParams, since = +q.get("played") || 0;
+  const k = Buffer.from(q.get("k") || ""), want = Buffer.from(SYNC_KEY);
+  if (!since || !want.length || k.length !== want.length || !crypto.timingSafeEqual(k, want)) { res.writeHead(404); return res.end(); }
   res.writeHead(200, { "content-type": "application/json" });
-  res.end(JSON.stringify({ boot: BOOT, nextSlot: slotUse.keys().next().value, slotUse: [...slotUse], slots, playedAt: [...playedAt], lists: fresh }));
+  res.end(JSON.stringify({ playedAt: [...playedAt].filter(([, t]) => t > since).slice(-SYNC_MAX) })); // seulement les videos vues depuis "since"
 }
 // Ordre exact de recyclage des numeros (proposition de goobitydop, #5). Avec le seul nextSlot, un numero ancien mais reutilise
 // juste avant le redemarrage etait recycle parmi les premiers, en pleine partie.
@@ -1076,13 +1059,12 @@ function takeState(s) {
   if (!s || !Array.isArray(s.slots) || s.slots.length !== SLOTS) return false;
   s.slots.forEach((v, i) => { slots[i] = v; if (v) slotOf.set(v.id, i); });
   restoreSlotUse(s.slotUse, s.nextSlot);
-  for (const [id, t] of s.playedAt || []) markPlayed(id, t); // garde la date la plus recente des deux serveurs
   for (const [k, h] of s.lists || []) keepList(k, h);
   for (const [k, p] of s.profiles || []) profiles.set(k, p);
   BOOT = String(s.boot); // meme BOOT : le monde ne recharge pas les joueurs
   return true;
 }
-// Meme relais sur disque, pour un redemarrage sur la meme machine (mise a jour) : numeros, listes et profils sont repris.
+// Passage de relais sur disque, pour un redemarrage (mise a jour) : numeros, listes et profils sont repris, les parties continuent.
 // Sans lui, tous les joueurs se reinscrivaient d'un coup et TikTok bloquait notre adresse pendant pres d'une heure (16/12, deux fois).
 const RELAY_FILE = PLAYED_FILE.slice(0, PLAYED_FILE.lastIndexOf("/")) + "/relais.json", RELAY_MS = 10 * 60000;
 function saveRelay() {
@@ -1096,15 +1078,8 @@ function loadRelay() {
   if (!(Date.now() - s.at < RELAY_MS) || !takeState(s)) return "";
   return `memoire reprise : ${s.slots.filter(Boolean).length} videos, ${lists.size} listes, ${profiles.size} profils`;
 }
-async function inherit(base) {
-  try {
-    const { status, data: s } = await axios.get(base + "/state?k=" + STATE_KEY, { timeout: 20000, validateStatus: () => true });
-    if (status !== 200 || !takeState(s)) return "aucun etat (http " + status + ")";
-    return `etat repris : ${s.slots.filter(Boolean).length} videos, ${lists.size} listes`;
-  } catch (e) { return "pas de relais : " + String(e.message).slice(0, 60); }
-}
 // Synchro de l'historique "deja vues" avec les autres serveurs (PEER_URL = leurs adresses https, separees par des virgules) :
-// toutes les 2 min, on recupere ce que chacun a vu depuis la derniere fois. Meme route /state et meme cle que le relais.
+// toutes les 2 min, on recupere ce que chacun a vu depuis la derniere fois.
 // Un serveur eteint : la requete echoue sans bruit et on reprend au prochain tour (rien n'est perdu, "since" ne bouge pas).
 // 1re copie = 30 jours (~2,3 Mo, de 9 a plus de 90 s via Funnel, mesure le 14/12) : 5 min max au lieu de 20 s, sinon elle
 // echouait toujours et "since" ne bougeait jamais. Ensuite, quelques Ko.
@@ -1149,28 +1124,22 @@ function diagLine() {
   let items = 0, chars = 0;
   for (const h of lists.values()) for (const v of h.list) { items++; chars += v.play.length + v.id.length + v.author.length; }
   let held = 0, heldN = 0; const seen = new Set();
-  for (const res of streaming) { const e = res.wlEntry; if (e && e.dropped && !seen.has(e)) { seen.add(e); held += e.size; heldN++; } } // sorties du cache mais encore en envoi
+  for (const res of streaming) { const e = res.wlEntry; if (e && e.dropped && !seen.has(e)) { seen.add(e); held += e.buf.length; heldN++; } } // sorties du cache mais encore en envoi
   const reqs = Object.entries(reqCount).sort((a, b) => b[1] - a[1]).map(([k, n]) => k + "=" + n).join(" ");
   reqCount = {};
   const age = slotAge === Infinity ? "-" : Math.min(9999, Math.round(slotAge / 60000)) + "min"; slotAge = Infinity;
   server.getConnections((err, socks) => console.log(
     `diag rss=${MO(m.rss)} tas=${MO(m.heapUsed)}/${MO(m.heapTotal)} hors-tas=${MO(m.external)} buffers=${MO(m.arrayBuffers)}` +
     ` | listes=${lists.size} videos=${items} ~${MO(chars * 2)}Mo lectures=${reading} fond=${bgActive}+${bgQueue.length}attente signeur=${signStats.neufs}neufs/${signStats.relances}relances vides=${signStats.vides} rythme=${Math.floor(tokens)}/${BURST} frein=${Object.keys(brake).filter((k) => brake[k].wait).join("") || "-"} profils=${profiles.size}` +
-    ` | cache=${vcache.size}v/${MO(vbytes)}Mo envois=${streaming.size} retenues=${heldN}v/${MO(held)}Mo relais=${relays}` +
+    ` | cache=${vcache.size}v/${MO(vbytes)}Mo envois=${streaming.size} retenues=${heldN}v/${MO(held)}Mo reprises=${reprises}` +
     ` | conv images=${convStats.images} lourdes=${convStats.lourde} ratees=${convStats.ratees} remplacees=${convStats.remplacees} mortes=${convStats.mortes} attente=${convWait.images}+${convWait.lourde} debit=${(dlRate / 1e6).toFixed(1)}Mo/s lenteur=${convSlow.toFixed(2)} numeros=${age}` +
     ` | sockets=${err ? "?" : socks} vues=${playedAt.size} | req/min ${reqs || "-"}`));
 }
 if (require.main === module) setInterval(diagLine, 60000).unref();
 
 if (require.main === module) {
-  const base = process.env.INHERIT_FROM || process.env.RENDER_EXTERNAL_URL, kept = loadRelay();
-  (!kept && base ? inherit(base) : Promise.resolve(kept || "premier demarrage")).then((msg) => {
-    diag.push(new Date().toISOString().slice(11, 19) + " demarrage v" + VER + " : " + msg);
-    server.listen(PORT, () => console.log("WhoLiked server on :" + PORT + " (" + msg + ")"));
-  });
+  const msg = loadRelay() || "premier demarrage";
+  diag.push(new Date().toISOString().slice(11, 19) + " demarrage v" + VER + " : " + msg);
+  server.listen(PORT, () => console.log("WhoLiked server on :" + PORT + " (" + msg + ")"));
 }
-// Render gratuit s'endort apres 15 min sans visite (~50 s de reveil pour le premier joueur).
-// KEEP_AWAKE=1 dans Render : le serveur se visite lui-meme toutes les 10 min (RENDER_EXTERNAL_URL est fourni par Render).
-if (require.main === module && process.env.KEEP_AWAKE === "1" && process.env.RENDER_EXTERNAL_URL)
-  setInterval(() => axios.get(process.env.RENDER_EXTERNAL_URL, { timeout: 10000, validateStatus: () => true }).catch(() => {}), 10 * 60000);
-module.exports = { announce, annLine, inherit, turn, saveRelay, loadRelay, brake, boot: () => BOOT, profiles, pick, holdAt, take, slotOf, slotUse, failedAt, jobs, convStats, convert, convOk, listItem, convReady, convClean, convTune, syncPeer, PEERS, fetchList, bgNow: () => [bgActive, bgQueue.length], solveWaf, fetchPage, signWindow, signStats,profile, playedAt, markPlayed, savePlayed, loadSeed, keepList, lists, slots, vcache, server, diagLine, relaysNow: () => relays, keyPiece, KEYS, K_START, K_END, syncPeer };
+module.exports = { announce, annLine, turn, saveRelay, loadRelay, brake, boot: () => BOOT, profiles, pick, holdAt, take, slotOf, slotUse, failedAt, jobs, convStats, convert, convOk, listItem, convReady, convClean, convTune, syncPeer, PEERS, fetchList, bgNow: () => [bgActive, bgQueue.length], solveWaf, fetchPage, signWindow, signStats, profile, playedAt, markPlayed, savePlayed, loadSeed, keepList, lists, slots, vcache, server, diagLine, keyPiece, KEYS, K_START, K_END };
