@@ -1,5 +1,5 @@
 // WhoLiked VRChat - serveur minimal.
-// GET /u/<pseudo>  -> texte lu par Udon (likes "L" + republications "F" du pseudo, chaque video recoit un numero de slot)
+// GET /u/<pseudo>  -> texte lu par Udon (likes "L" + republications "F" du pseudo, chaque video recoit un numero de slot et un reglage de volume en dB)
 // GET /v/<slot>    -> flux mp4 de la video (proxy, Range supporte) pour le lecteur video VRChat
 // Le cookie du compte bot est lu dans cookie.txt (ou la variable TT_COOKIE). Jamais renvoye au client.
 const http = require("http");
@@ -118,7 +118,7 @@ function dead(v, why) {
 // Une autre video de la meme liste prend ce numero pour tout le monde : la manche reste juste. Jamais vue et sans numero de preference.
 // 3 remplacantes au plus par numero : si TikTok se met a tout refuser, on ne lui redemande pas toute la liste.
 function replaceDead(slot, v) {
-  const n = (v.sub || 0) + 1, hit = lists.get(v.from), rank = (o) => (held(o) ? 2 : 0) + (recent(o) ? 1 : 0);
+  const n = (v.sub || 0) + 1, hit = lists.get(v.from), rank = (o) => (held(o) ? 2 : 0) + (recent(o) ? 1 : 0) + dbGap(o, v) / 100;
   const ok = n > 3 || !hit ? [] : hit.list.filter((o) => !o.conv && o.id !== v.id && !(Date.now() - (failedAt.get(o.id) || 0) < FAIL_MS));
   if (!ok.length) return null;
   const alt = { ...ok.reduce((a, b) => (rank(b) < rank(a) ? b : a)), sub: n };
@@ -126,6 +126,8 @@ function replaceDead(slot, v) {
   if (!held(alt)) slotOf.set(alt.id, slot);
   return alt;
 }
+// Le monde garde le reglage de volume de la video remplacee : a choix egal, la remplacante au volume le plus proche.
+const dbGap = (a, b) => Math.abs((a.db || 0) - (b.db || 0));
 const recent = (v) => Date.now() - (playedAt.get(v.id) || 0) < NO_REPEAT_MS || Date.now() - (failedAt.get(v.id) || 0) < FAIL_MS;
 
 // Signatures TikTok : la bibliotheque monte 2 faux navigateurs (jsdom) neufs par page puis les jette : ~34 ms de CPU par page
@@ -254,7 +256,7 @@ async function fetchList(kind, id, secUid) {
     if (out.length < PER_LIST && (!v.conv || nConv < PER_CONV)) { out.push(v); if (v.conv) nConv++; }
     else if (!v.conv) { spare.push(v); if (spare.length >= PER_CONV) break; }
   }
-  out = out.map((v) => (v.conv ? { ...v, alt: spare.shift() } : v)) // alt : sa remplacante si la conversion n'aboutit pas a temps
+  out = out.map((v) => (v.conv ? { ...v, alt: spare.sort((a, b) => dbGap(a, v) - dbGap(b, v)).shift() } : v)) // alt : sa remplacante si la conversion n'aboutit pas a temps
     .filter((v) => v.conv !== "lourde" || v.alt);
   out.total = hit.list.length; // nombre deja charge (affiche dans le menu debug du monde)
   return out;
@@ -278,11 +280,19 @@ function pick(vi) {
   }
   return null;
 }
+// Meme volume pour toutes les videos : TikTok donne celui de chacune (Loudness en LUFS, Peak de 0 a 1). On en tire un reglage en dB, que le
+// monde applique une seule fois au debut de la video. VOL_REF : la mediane de 627 videos, donc le volume moyen ne change pas.
+// +9 au plus (reserve du mixeur du monde) et jamais jusqu'a saturer. 0 : volume inconnu, son d'origine.
+const VOL_REF = -20;
+function volDb({ Loudness, Peak }) {
+  const l = +Loudness, room = Peak > 0 ? -20 * Math.log10(Peak) : 0;
+  return l < 0 ? Math.round(Math.max(-20, Math.min(VOL_REF - l, 9, room))) : 0;
+}
 // Publication de la liste TikTok -> ce qu'on garde (null : rien a lire). conv : a convertir avant de l'envoyer.
 function listItem(v, viaPage) {
   if (!v.author) return null;
-  const vi = v.video || {}, it = { id: v.id, author: v.author.uniqueId, viaPage };
-  if (v.imagePost) return { ...it, play: "images:" + v.id, conv: "images" };
+  const vi = v.video || {}, it = { id: v.id, author: v.author.uniqueId, db: volDb(vi.volumeInfo || {}), viaPage };
+  if (v.imagePost) return { ...it, db: 0, play: "images:" + v.id, conv: "images" }; // son regle pendant la conversion
   if (!vi.playAddr) return null;
   const pk = pick(vi);
   if (pk) return { ...it, ...pk };
@@ -441,8 +451,9 @@ async function user(pseudo) {
     fetchList("R", uid, secUid).catch(() => []),
   ]);
   const out = ["OK", uniqueId, `L:${likes.length ? "OK" : "PRIVATE"}`, `F:${reposts.length ? "OK" : "NONE"}`];
-  for (const v of likes) out.push(`L|${take(v)}|${v.author}`);
-  for (const v of reposts) out.push(`F|${take(v)}|${v.author}`);
+  // db : ignore par les mondes d'avant le 25/12 ; absent des listes gardees depuis une version d'avant
+  for (const v of likes) out.push(`L|${take(v)}|${v.author}|${v.db || 0}`);
+  for (const v of reposts) out.push(`F|${take(v)}|${v.author}|${v.db || 0}`);
   out.push(`N|${likes.total || 0}|${reposts.total || 0}`); // totaux charges ; ignore par les anciennes versions du monde
   return out.join("\n") + "\n";
 }
@@ -638,6 +649,14 @@ async function convHeavy(v, dir, signal, j) {
   await ff.done;
 }
 
+// Reglage de volume d'un morceau, mesure sur ce qui s'entendra.
+async function soundDb(input, signal) {
+  const p = ffmpeg(["-loglevel", "info", "-nostats", "-t", String(CONV_SECS), ...input, "-vn", "-af", "ebur128=peak=sample:framelog=verbose", "-f", "null", "-"], signal);
+  let s = ""; p.stderr.on("data", (c) => (s += c));
+  await p.done;
+  const n = (re) => (re.exec(s) || [])[1], peak = n(/Peak:\s+(-?[\d.]+) dBFS/);
+  return volDb({ Loudness: n(/I:\s+(-?[\d.]+) LUFS/), Peak: peak && 10 ** (peak / 20) });
+}
 // Publication en images -> video : 1 image reste affichee, plusieurs defilent (3 s chacune), avec le son d'origine en boucle.
 // Les images sont mises cote a cote en une seule bande fixe et on deplace le cadre dessus : presque rien a calculer.
 async function convImages(v, dir, signal) {
@@ -664,9 +683,9 @@ async function convImages(v, dir, signal) {
   const even = (x) => 2 * Math.round(x / 2), W = even(ratio >= 1 ? 720 * ratio : 720), H = even(ratio >= 1 ? 720 : 720 / ratio);
   const fit = args.map((_, i) => `[${i}:v]scale=${W}:${H}:force_original_aspect_ratio=decrease:flags=fast_bilinear:out_range=tv,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[p${i}]`).join(";");
   const move = n > 1 ? args.map((_, i) => `[p${i}]`).join("") + `hstack=inputs=${n + 1},loop=-1:1,setpts=N/30/TB,crop=${W}:${H}:'${W}*(mod(floor(t/3),${n})+clip((mod(t,3)-2.65)/0.35,0,1))':0[v]` : "[p0]loop=-1:1,setpts=N/30/TB[v]";
-  let a = ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"];
-  if (snd && snd.length) { fs.writeFileSync(dir + "/son", snd); a = ["-stream_loop", "-1", ...WL, "-f", snd.toString("latin1", 4, 8) === "ftyp" ? "mov" : "mp3", "-i", dir + "/son"]; }
-  const out = (audio) => ffmpeg([...args.flat(), ...audio, "-filter_complex", fit + ";" + move, "-map", "[v]", "-map", args.length + ":a:0", "-r", "30", "-t", String(CONV_SECS), ...X264, "-c:a", "aac", "-b:a", "128k", dir + "/out.mp4"], signal).done;
+  let a = ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"], db = 0;
+  if (snd && snd.length) { fs.writeFileSync(dir + "/son", snd); a = ["-stream_loop", "-1", ...WL, "-f", snd.toString("latin1", 4, 8) === "ftyp" ? "mov" : "mp3", "-i", dir + "/son"]; db = await soundDb(a.slice(2), signal).catch(() => 0); } // mesure ratee : son d'origine
+  const out = (audio) => ffmpeg([...args.flat(), ...audio, "-filter_complex", fit + ";" + move, "-map", "[v]", "-map", args.length + ":a:0", "-r", "30", "-t", String(CONV_SECS), ...X264, "-af", `volume=${db}dB`, "-c:a", "aac", "-b:a", "128k", dir + "/out.mp4"], signal).done;
   await out(a);
 }
 
