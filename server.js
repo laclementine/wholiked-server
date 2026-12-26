@@ -280,6 +280,15 @@ function pick(vi) {
   }
   return null;
 }
+// Version legere : le H.265 de TikTok, meme regle que ci-dessus (la plus legere a partir de 540p), pese la moitie ou moins. Windows ne le lit
+// qu'avec une extension : le monde essaie /h/warm dans le lobby et ne demande /h/N que si ca marche. hvc1 seulement (hev1 et h266 : refuses
+// par Windows). null : pas de version vraiment plus legere, le joueur recoit la meme que les autres.
+function pickLight(vi) {
+  const dim = (b) => Math.min(b.PlayAddr.Width || 0, b.PlayAddr.Height || 0), all = (vi.bitrateInfo || []).filter((b) => b.PlayAddr && (b.PlayAddr.UrlList || []).length && b.Bitrate > 0);
+  const ok = all.filter((b) => b.CodecType === "h265_hvc1" && dim(b) >= 540 && dim(b) <= 720 && !(b.BitrateFPS > 60)).sort((a, b) => a.Bitrate - b.Bitrate)[0];
+  const std = Math.min(vi.bitrate || Infinity, ...all.filter((b) => b.CodecType === "h264" && dim(b) >= 540).map((b) => b.Bitrate));
+  return ok && ok.Bitrate < 0.85 * std ? ok.PlayAddr.UrlList[0] : null;
+}
 // Meme volume pour toutes les videos : TikTok donne celui de chacune (Loudness en LUFS, Peak de 0 a 1). On en tire un reglage en dB, que le
 // monde applique une seule fois au debut de la video. VOL_REF : la mediane de 627 videos, donc le volume moyen ne change pas.
 // +9 au plus (reserve du mixeur du monde) et jamais jusqu'a saturer. 0 : volume inconnu, son d'origine.
@@ -295,7 +304,7 @@ function listItem(v, viaPage) {
   if (v.imagePost) return { ...it, db: 0, play: "images:" + v.id, conv: "images" }; // son regle pendant la conversion
   if (!vi.playAddr) return null;
   const pk = pick(vi);
-  if (pk) return { ...it, ...pk };
+  if (pk) { const h = pickLight(vi); return { ...it, ...pk, ...(h && { h: viaPage ? 1 : h }) }; } // republication : lien relu sur sa page
   const secs = Math.max(1, vi.duration || CONV_SECS), part = Math.min(1, CONV_SECS / secs);
   return { ...it, play: vi.playAddr, conv: "lourde", bytes: (+vi.size || (vi.bitrate || 25e6) / 8 * secs) * part,
     work: secs * part * ((vi.width || 1080) * (vi.height || 1920)) / (1080 * 1920) * (/hevc|h265|bytevc1/i.test(vi.codecType || "") ? 1.7 : 1) };
@@ -473,10 +482,10 @@ const MEM_VIDEOS_MAX = 1536 * 1024 * 1024;
 function dropVideo(slot) { const e = vcache.get(slot); if (e) { e.dropped = true; vbytes -= e.buf.length; vcache.delete(slot); } }
 // Lien a lire chez TikTok. Republication : le lien de la liste est refuse par TikTok (verifie), celui de la page marche.
 async function videoLink(v, net) {
-  if (!v.viaPage) return { link: v.play, ck: COOKIE, ua: UA };
+  if (!v.viaPage) return { link: v.light ? v.h : v.play, ck: COOKIE, ua: UA };
   const { it, ck } = await pageItem(v, net);
-  const link = (pick(it.video) || { play: it.video.playAddr }).play;
-  if (!link) throw dead(v, "sans lien");
+  const link = v.light ? pickLight(it.video) : (pick(it.video) || { play: it.video.playAddr }).play;
+  if (!link) throw v.light ? new Error("plus de version legere") : dead(v, "sans lien");
   return { link, ck, ua: PAGE_UA };
 }
 // Publication lue sur sa page, et les cookies qui donnent acces a ses fichiers
@@ -723,6 +732,7 @@ function getVideo(slot, v) {
   const entry = { play: v.play, size: 0, buf: Buffer.alloc(0), got: 0, goal: Infinity, loading: false, failed: false, waiters: [] };
   entry.wake = () => { const w = entry.waiters; entry.waiters = []; w.forEach((f) => f()); };
   entry.more = () => new Promise((r) => entry.waiters.push(r));
+  const gone = (why) => (v.light ? new Error("refusee (" + why + ")") : dead(v, why)); // la version normale marche peut-etre encore
   let first, src = null; entry.ready = new Promise((r) => (first = r)); // true : l'envoi peut commencer ; false : echec
   const stop = () => Math.min(entry.goal, entry.size);
   // Memoire de la video, comptee seulement tant qu'elle est dans le cache. Avant, une video sortie du cache pendant son chargement restait
@@ -743,7 +753,7 @@ function getVideo(slot, v) {
         ...net, responseType: "stream", validateStatus: () => true,
         headers: { "user-agent": src.ua, cookie: src.ck, referer: "https://www.tiktok.com/", ...(from ? { range: `bytes=${from}-` } : {}) },
       });
-      if (r.status === 404 || r.status === 410) { markPlayed(v.id); throw dead(v, r.status); } // retiree de TikTok : sinon elle serait retiree au sort sans arret
+      if (r.status === 404 || r.status === 410) { if (!v.light) markPlayed(v.id); throw gone(r.status); } // retiree de TikTok : sinon elle serait retiree au sort sans arret
       const size = +(/\/(\d+)$/.exec(r.headers["content-range"] || "") || [0, r.headers["content-length"]])[1] || 0;
       if ((r.status !== 200 && r.status !== 206) || !/video|octet/.test(r.headers["content-type"] || "") || !size || (entry.size && size !== entry.size)) throw new Error(`pas servable (${r.status}, ${size} o)`);
       let skip = r.status === 200 ? from : 0; // reprise ignoree : tout est renvoye depuis le debut
@@ -755,13 +765,13 @@ function getVideo(slot, v) {
         c = c.subarray(0, stop() - entry.got);
         if (entry.got + c.length > entry.buf.length) {
           const n = entry.goal < Infinity ? stop() : Math.min(entry.size, Math.max(entry.got + c.length, 2 * entry.buf.length));
-          if (n > VIDEO_MAX) throw dead(v, "trop grosse");
+          if (n > VIDEO_MAX) throw gone("trop grosse");
           const b = Buffer.allocUnsafe(n); entry.buf.copy(b, 0, 0, entry.got); keep(b);
         }
         c.copy(entry.buf, entry.got); entry.got += c.length;
         if (entry.goal === Infinity && (holdAt(entry), entry.hold)) { // index lu : on sait ou s'arreter
           entry.goal = Math.min(entry.hold, entry.size);
-          if (entry.goal > VIDEO_MAX) throw dead(v, "trop grosse"); // index a la fin : une autre video prend sa place
+          if (entry.goal > VIDEO_MAX) throw gone("trop grosse"); // index a la fin : une autre video prend sa place
           first(true);
         }
         entry.wake();
@@ -786,9 +796,9 @@ function getVideo(slot, v) {
   }
   entry.rest = () => { if (entry.goal < entry.size) { entry.goal = entry.size; if (!entry.loading) load(); } }; // un joueur a besoin de la suite
   function fail(msg) {
-    if (failedAt.size >= 5000) failedAt.clear();
-    failedAt.set(v.id, Date.now());
-    console.error("video", slot, String(msg).slice(0, 120));
+    if (v.light) { lightStats.ratees++; if (lightBad.size >= 5000) lightBad.clear(); lightBad.add(v.id); }
+    else { if (failedAt.size >= 5000) failedAt.clear(); failedAt.set(v.id, Date.now()); }
+    console.error(v.light ? "legere" : "video", slot, String(msg).slice(0, 120));
     entry.failed = true; if (vcache.get(slot) === entry) dropVideo(slot); // le prochain essai retelechargera
     first(false); entry.wake();
   }
@@ -875,7 +885,9 @@ async function sendRange(entry, res, start, end) {
 // video de rechauffe (1 s, noire, silencieuse, 2,7 Ko) : le monde la lit dans le lobby pour que le lecteur VRChat
 // et son resolveur de liens soient deja prets a la 1re partie (sinon les 2 premieres videos trainaient)
 const WARM = Buffer.from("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", "base64");
-function sendWarm(req, res) {
+// essai H.265 (20 s, 256x256, blanche, sans son) : le monde verifie que l'image est vraiment blanche avant de demander des /h/N
+const WARMH = Buffer.from("AAAAHGZ0eXBpc29tAAACAGlzb21pc28ybXA0MQAADMxtb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAABOIAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAL93RyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAABOIAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAABAAAAAQAAAAAAACRlZHRzAAAAHGVsc3QAAAAAAAAAAQAATiAAAAgAAAEAAAAAC29tZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAACgAAAMgAFXEAAAAAAAtaGRscgAAAAAAAAAAdmlkZQAAAAAAAAAAAAAAAFZpZGVvSGFuZGxlcgAAAAsabWluZgAAABR2bWhkAAAAAQAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAAK2nN0YmwAAAEKc3RzZAAAAAAAAAABAAAA+mh2YzEAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAABAAEAAEgAAABIAAAAAAAAAAEUTGF2YzYzLjEuMTAyIGxpYngyNjUAAAAAAAAAAAAAAAAY//8AAAB2aHZjQwEBYAAAAJAAAAAAADzwAPz9+PgAAA8DoAABABhAAQwB//8BYAAAAwCQAAADAAADADyVmAmhAAEAKUIBAQFgAAADAJAAAAMAAAMAPKAICAQFllZpJMrwFoCAAAADAIAAAAUEogABAAdEAcFytGJAAAAACmZpZWwBAAAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAAAAAAAAkPAAAAAAAAABhzdHRzAAAAAAAAAAEAAADIAAAEAAAAACBzdHNzAAAAAAAAAAQAAAABAAAALwAAAGEAAACTAAAA1HNkdHAAAAAAIBAQGBgYEBAYGBgQEBgYGBAQGBgQEBgYGBAYEBAQEBgQEBAQGBAQGBgYEBAQGCAQGBgYEBAYGBgQEBgYGBAQGBgQEBgYGBAYEBAQEBgQEBAQGBAQGBgYEBAQGBAQGBgYIBAYGBgQEBgYGBAQGBgYEBAYGBAQGBgYEBgQEBAQGBAQEBAYEBAYGBgQEBAYEBAYGBggEBgYGBAQGBgYEBAYGBgQEBgYEBAYGBgQGBAQEBAYEBAQEBgQEBgYGBAQEBgQEBgYGBAQGBgAAAVYY3R0cwAAAAAAAACpAAAAAQAACAAAAAABAAAYAAAAAAEAAAwAAAAAAgAAAAAAAAABAAAEAAAAAAEAABgAAAAAAQAADAAAAAACAAAAAAAAAAEAAAQAAAAAAQAAGAAAAAABAAAMAAAAAAIAAAAAAAAAAQAABAAAAAABAAAUAAAAAAEAAAgAAAAAAQAAAAAAAAABAAAEAAAAAAEAABgAAAAAAQAADAAAAAACAAAAAAAAAAEAAAQAAAAAAQAADAAAAAABAAAEAAAAAAIAAAgAAAAAAQAAEAAAAAABAAAIAAAAAAEAAAAAAAAAAgAACAAAAAABAAAQAAAAAAEAAAgAAAAAAQAAAAAAAAABAAAYAAAAAAEAAAwAAAAAAgAAAAAAAAABAAAEAAAAAAEAAAgAAAAAAQAAEAAAAAABAAAIAAAAAAEAAAAAAAAAAQAAGAAAAAABAAAMAAAAAAIAAAAAAAAAAQAABAAAAAABAAAYAAAAAAEAAAwAAAAAAgAAAAAAAAABAAAEAAAAAAEAABgAAAAAAQAADAAAAAACAAAAAAAAAAEAAAQAAAAAAQAAFAAAAAABAAAIAAAAAAEAAAAAAAAAAQAABAAAAAABAAAYAAAAAAEAAAwAAAAAAgAAAAAAAAABAAAEAAAAAAEAAAwAAAAAAQAABAAAAAACAAAIAAAAAAEAABAAAAAAAQAACAAAAAABAAAAAAAAAAIAAAgAAAAAAQAAEAAAAAABAAAIAAAAAAEAAAAAAAAAAQAAGAAAAAABAAAMAAAAAAIAAAAAAAAAAQAABAAAAAABAAAIAAAAAAEAABAAAAAAAQAACAAAAAABAAAAAAAAAAEAABgAAAAAAQAADAAAAAACAAAAAAAAAAEAAAQAAAAAAQAAGAAAAAABAAAMAAAAAAIAAAAAAAAAAQAABAAAAAABAAAYAAAAAAEAAAwAAAAAAgAAAAAAAAABAAAEAAAAAAEAABgAAAAAAQAADAAAAAACAAAAAAAAAAEAAAQAAAAAAQAAFAAAAAABAAAIAAAAAAEAAAAAAAAAAQAABAAAAAABAAAYAAAAAAEAAAwAAAAAAgAAAAAAAAABAAAEAAAAAAEAAAwAAAAAAQAABAAAAAACAAAIAAAAAAEAABAAAAAAAQAACAAAAAABAAAAAAAAAAIAAAgAAAAAAQAAEAAAAAABAAAIAAAAAAEAAAAAAAAAAQAAGAAAAAABAAAMAAAAAAIAAAAAAAAAAQAABAAAAAABAAAIAAAAAAEAABAAAAAAAQAACAAAAAABAAAAAAAAAAEAABgAAAAAAQAADAAAAAACAAAAAAAAAAEAAAQAAAAAAQAAGAAAAAABAAAMAAAAAAIAAAAAAAAAAQAABAAAAAABAAAYAAAAAAEAAAwAAAAAAgAAAAAAAAABAAAEAAAAAAEAABgAAAAAAQAADAAAAAACAAAAAAAAAAEAAAQAAAAAAQAAFAAAAAABAAAIAAAAAAEAAAAAAAAAAQAABAAAAAABAAAYAAAAAAEAAAwAAAAAAgAAAAAAAAABAAAEAAAAAAEAAAwAAAAAAQAABAAAAAACAAAIAAAAAAEAABAAAAAAAQAACAAAAAABAAAAAAAAAAIAAAgAAAAAAQAAEAAAAAABAAAIAAAAAAEAAAAAAAAAAQAAGAAAAAABAAAMAAAAAAIAAAAAAAAAAQAABAAAAAABAAAIAAAAAAEAABAAAAAAAQAACAAAAAABAAAAAAAAAAEAABgAAAAAAQAADAAAAAACAAAAAAAAAAEAAAQAAAAAAQAAFAAAAAABAAAIAAAAAAEAAAAAAAAAAQAABAAAAAAcc3RzYwAAAAAAAAABAAAAAQAAAMgAAAABAAADNHN0c3oAAAAAAAAAAAAAAMgAAAAwAAAAHAAAABoAAAAbAAAAGwAAABsAAAAeAAAAHAAAABwAAAAcAAAAHAAAAB8AAAAcAAAAHAAAABwAAAAcAAAAHwAAABwAAAAcAAAAHAAAAB8AAAAcAAAAHAAAABwAAAAcAAAAHwAAABwAAAAfAAAAHwAAAB8AAAAbAAAAGwAAAB4AAAAeAAAAHgAAABsAAAAbAAAAHwAAABwAAAAcAAAAHAAAABsAAAAfAAAAHwAAABsAAAAbAAAANQAAABwAAAAcAAAAHAAAABsAAAAcAAAAGgAAABsAAAAbAAAAGwAAAB4AAAAcAAAAHAAAABwAAAAcAAAAHwAAABwAAAAcAAAAHAAAAB8AAAAcAAAAHAAAABwAAAAcAAAAHwAAABwAAAAfAAAAHwAAAB8AAAAbAAAAGwAAAB4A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", "base64");
+function sendWarm(req, res, WARM) {
   const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || ""), n = WARM.length;
   const h = { "content-type": "video/mp4", "accept-ranges": "bytes", "cache-control": "no-store" };
   if (!m || (!m[1] && !m[2])) { h["content-length"] = n; res.writeHead(200, h); return res.end(WARM); }
@@ -885,7 +897,8 @@ function sendWarm(req, res) {
   res.end(WARM.subarray(start, end + 1));
 }
 
-async function video(slot, req, res) {
+const lightStats = { envois: 0, sans: 0, ratees: 0 }, lightBad = new Set(); // sans : pas de version legere pour cette video
+async function video(slot, req, res, light) {
   // joueur qui ne lit plus rien pendant 90 s (connexion decrochee sans fermeture) : on coupe, la video est liberee
   res.setTimeout(90000, () => res.destroy());
   let v = slots[slot];
@@ -893,9 +906,11 @@ async function video(slot, req, res) {
   touch(slot); // numero en cours d'utilisation : recycle en dernier
   if (isDead(v) && !(v = replaceDead(slot, v))) { res.writeHead(404); return res.end(); } // rien a mettre a la place, et TikTok n'est plus redemande
   if (v.conv) v = await settle(slot, v, clientIp(req), res);
-  const cached = vcache.get(slot);
+  if (light && (v.conv || !v.h || lightBad.has(v.id))) { light = false; lightStats.sans++; }
+  const key = light ? "h" + slot : slot; if (light) { v = { ...v, light: true, play: "h265:" + v.id }; lightStats.envois++; }
+  const cached = vcache.get(key);
   if (!v.conv && !(cached && cached.play === v.play) && process.memoryUsage().arrayBuffers > MEM_VIDEOS_MAX) { res.writeHead(503); return res.end(); }
-  const entry = getVideo(slot, v), ready = await entry.ready;
+  const entry = getVideo(key, v), ready = await entry.ready;
   // Joueur parti pendant l'attente de TikTok : son depart est deja passe, l'envoi l'attendrait pour toujours en gardant la video
   // en memoire (108 envois fantomes pour 8 connexions le matin du 15/12).
   if (res.destroyed) return;
@@ -916,6 +931,7 @@ async function video(slot, req, res) {
     else res.destroy(); // coupure TikTok en route : le lecteur reessaiera
     return;
   }
+  if (light) return video(slot, req, res, true); // version legere en echec (lightBad) : la normale ; video supprimee : sa remplacante
   // Morte chez TikTok, ou conversion ratee : meme demande, avec une autre video de sa liste, la meme pour tous. Sinon le joueur reessaiera.
   const now = slots[slot];
   if (isDead(v) || (v.conv && ((now && now.id !== v.id) || replaceDead(slot, v)))) return video(slot, req, res);
@@ -1013,8 +1029,8 @@ function announce(raw, now = Date.now()) {
 
 const server = http.createServer(async (req, res) => {
   let path; try { path = decodeURIComponent(req.url.split("?")[0]); } catch { path = req.url.split("?")[0]; }
-  const [, kind, arg] = path.split("/");
-  console.log(new Date().toISOString(), req.method, kind, kind === "a" ? "(annonce)" : arg); // jamais le code
+  const [, kind, arg] = path.split("/"), isV = kind === "v" || kind === "h";
+  console.log(new Date().toISOString(), req.method, isV && arg !== "warm" ? "v" : kind, kind === "a" ? "(annonce)" : arg); // jamais le code ; /h compte comme /v (la mise a jour automatique y estime les joueurs)
   countReq(req, kind);
   if (kind === "a") {
     if (tooMany(req, "autre")) { res.writeHead(429, { "retry-after": "30" }); return res.end(); }
@@ -1023,9 +1039,9 @@ const server = http.createServer(async (req, res) => {
     return res.end(raw ? announce(raw) : "ANNERR\nAdresse abîmée\n");
   }
   try {
-    const asked = kind === "v" || kind === "state" || kind === "warm" || kind === "ping" || kind === "k" || !kind ? null : pseudoOf(path); // /ping = racine (anciennes versions du monde)
+    const asked = isV || kind === "state" || kind === "warm" || kind === "ping" || kind === "k" || !kind ? null : pseudoOf(path); // /ping = racine (anciennes versions du monde)
     const keyN = kind === "k" && /^\d+$/.test(arg) && +arg <= K_END ? +arg : -1;
-    const lim = kind === "u" || asked || keyN === K_END ? "u" : kind === "v" ? "v" : "autre";
+    const lim = kind === "u" || asked || keyN === K_END ? "u" : isV ? "v" : "autre";
     if (tooMany(req, lim)) {
       console.log("limite atteinte :", lim);
       if (lim === "u") { res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }); return res.end("ERROR\nTrop de demandes : reessaie dans une minute\n"); }
@@ -1045,13 +1061,14 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
       return res.end(await userOnce(pseudo));
     }
-    if (kind === "v" && /^\d+$/.test(arg) && +arg < SLOTS) return await video(+arg, req, res);
+    if (isV && /^\d+$/.test(arg) && +arg < SLOTS) return await video(+arg, req, res, kind === "h");
+    if (kind === "h" && arg === "warm") return sendWarm(req, res, WARMH); // deux morceaux : un ancien serveur prendrait /warmh pour un pseudo
     if (kind === "state") return sendState(req, res);
-    if (kind === "warm") return sendWarm(req, res);
+    if (kind === "warm") return sendWarm(req, res, WARM);
     res.writeHead(200, { "content-type": "text/plain" }); res.end("WhoLiked server OK\n" + BOOT + "\nVER:" + VER + "\nMEM:" + memState + " " + playedAt.size + "\n" + diag.join("\n") + "\n" + (annLine() && annLine() + "\n")); // BOOT change a chaque redemarrage -> le monde recharge les joueurs
   } catch (e) {
     console.error(e.message);
-    if (kind === "v") { if (res.headersSent) return res.destroy(); res.writeHead(502); return res.end(); } // pas de texte a la place d'une video (#4)
+    if (isV) { if (res.headersSent) return res.destroy(); res.writeHead(502); return res.end(); } // pas de texte a la place d'une video (#4)
     if (!res.headersSent) res.writeHead(200);
     res.end("ERROR\n" + String(e.message).slice(0, 900) + "\n"); // le monde ne lit que la 1re ligne
   }
@@ -1134,14 +1151,14 @@ function clientKind(ua) {
 }
 let reqCount = {};
 function countReq(req, kind) {
-  const k = (["u", "v", "k", "warm", "state"].includes(kind) ? kind : kind ? "autre" : "racine") + ":" + clientKind(req.headers["user-agent"]);
+  const k = (["u", "v", "h", "k", "warm", "state"].includes(kind) ? kind : kind ? "autre" : "racine") + ":" + clientKind(req.headers["user-agent"]);
   reqCount[k] = (reqCount[k] || 0) + 1;
 }
 const MO = (b) => Math.round(b / 1048576);
 function diagLine() {
   const m = process.memoryUsage();
   let items = 0, chars = 0;
-  for (const h of lists.values()) for (const v of h.list) { items++; chars += v.play.length + v.id.length + v.author.length; }
+  for (const h of lists.values()) for (const v of h.list) { items++; chars += v.play.length + String(v.h || '').length + v.id.length + v.author.length; }
   let held = 0, heldN = 0; const seen = new Set();
   for (const res of streaming) { const e = res.wlEntry; if (e && e.dropped && !seen.has(e)) { seen.add(e); held += e.buf.length; heldN++; } } // sorties du cache mais encore en envoi
   const reqs = Object.entries(reqCount).sort((a, b) => b[1] - a[1]).map(([k, n]) => k + "=" + n).join(" ");
@@ -1151,7 +1168,7 @@ function diagLine() {
     `diag rss=${MO(m.rss)} tas=${MO(m.heapUsed)}/${MO(m.heapTotal)} hors-tas=${MO(m.external)} buffers=${MO(m.arrayBuffers)}` +
     ` | listes=${lists.size} videos=${items} ~${MO(chars * 2)}Mo lectures=${reading} fond=${bgActive}+${bgQueue.length}attente signeur=${signStats.neufs}neufs/${signStats.relances}relances vides=${signStats.vides} rythme=${Math.floor(tokens)}/${BURST} frein=${Object.keys(brake).filter((k) => brake[k].wait).join("") || "-"} profils=${profiles.size}` +
     ` | cache=${vcache.size}v/${MO(vbytes)}Mo envois=${streaming.size} retenues=${heldN}v/${MO(held)}Mo reprises=${reprises}` +
-    ` | conv images=${convStats.images} lourdes=${convStats.lourde} ratees=${convStats.ratees} remplacees=${convStats.remplacees} mortes=${convStats.mortes} attente=${convWait.images}+${convWait.lourde} debit=${(dlRate / 1e6).toFixed(1)}Mo/s lenteur=${convSlow.toFixed(2)} numeros=${age}` +
+    ` | conv images=${convStats.images} lourdes=${convStats.lourde} ratees=${convStats.ratees} remplacees=${convStats.remplacees} mortes=${convStats.mortes} legeres=${lightStats.envois}/${lightStats.sans}sans/${lightStats.ratees}ratees attente=${convWait.images}+${convWait.lourde} debit=${(dlRate / 1e6).toFixed(1)}Mo/s lenteur=${convSlow.toFixed(2)} numeros=${age}` +
     ` | sockets=${err ? "?" : socks} vues=${playedAt.size} | req/min ${reqs || "-"}`));
 }
 if (require.main === module) setInterval(diagLine, 60000).unref();
