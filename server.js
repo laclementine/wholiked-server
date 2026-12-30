@@ -9,7 +9,9 @@ const https = require("https");
 const { spawn } = require("child_process");
 const axios = require("axios");
 // connexions TLS reutilisees vers TikTok : evite une poignee de main par requete
-axios.defaults.httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64 });
+// Relais (30/12) : ORIGIN_URL sur la machine louee (elle prend chaque video chez nous une fois et l'envoie a tous), RELAY_URL chez nous.
+const urlOf = (x) => (x || "").trim().replace(/\/+$/, ""), ORIGIN = urlOf(process.env.ORIGIN_URL), RELAY = ORIGIN ? "" : urlOf(process.env.RELAY_URL);
+axios.defaults.httpsAgent = new https.Agent({ keepAlive: true, maxSockets: ORIGIN ? 512 : 64 });
 // Nouvel essai : connexion neuve. Quand le reseau du serveur bascule (cle Wi-Fi / CPL), celles gardees ci-dessus ne repondent plus jamais.
 const freshAgent = new https.Agent({ keepAlive: false });
 const { TiktokService } = require("@tobyg74/tiktok-api-dl/lib/services/tiktokService");
@@ -22,7 +24,7 @@ const SLOTS = +process.env.SLOTS || 16384; // doit egaler le nombre d'URL /v/N p
 // passaient a la video d'un autre joueur (~18 % des manches d'une partie de 8 min ; 0 % avec 25 et le recyclage ci-dessous).
 const PER_LIST = 25;
 const MAX_FETCH = 200;        // videos lues chez TikTok par liste (reponse apres ~12 s, le reste en fond) ; 300 -> 200 le 14/12 : un tiers de demandes en moins chez TikTok
-const COOKIE = (process.env.TT_COOKIE || fs.readFileSync(__dirname + "/cookie.txt", "utf8")).trim();
+const COOKIE = ORIGIN ? "" : (process.env.TT_COOKIE || fs.readFileSync(__dirname + "/cookie.txt", "utf8")).trim(); // le relais ne parle jamais a TikTok
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/107.0.0.0 Safari/537.36 Edg/107.0.1418.35";
 
 let BOOT = String(Date.now()); // les slots vivent en memoire : un redemarrage les invalide (sauf passage de relais)
@@ -471,7 +473,7 @@ async function user(pseudo) {
 // Un seul telechargement chez TikTok, puis envoi depuis la memoire (Range gere ici). Les plus vieilles sont jetees au-dela de 300 Mo
 // (150 Mo jusqu'au 24/12 : 29 % des telechargements de la nuit etaient des videos jetees une minute plus tot ; 3 % avec 300 Mo).
 // VIDEO_MAX : au-dela, seule la partie visible est gardee, jamais la suite (videos de 327 Mo vues la nuit du 12/12).
-const CACHE_MAX = 300 * 1024 * 1024, VIDEO_MAX = 64 * 1024 * 1024;
+const CACHE_MAX = (+process.env.CACHE_MO || 300) * 1024 * 1024, VIDEO_MAX = 64 * 1024 * 1024;
 // Envoi progressif : le lecteur recoit les premiers octets des qu'ils arrivent de TikTok (avant : il attendait le
 // telechargement complet, 5 a 15 s de plus sur la 1re video). Tout reste en memoire pour les autres joueurs.
 const vcache = new Map(); // slot -> entree (voir getVideo)
@@ -482,7 +484,7 @@ const MEM_VIDEOS_MAX = 1536 * 1024 * 1024;
 function dropVideo(slot) { const e = vcache.get(slot); if (e) { e.dropped = true; vbytes -= e.buf.length; vcache.delete(slot); } }
 // Lien a lire chez TikTok. Republication : le lien de la liste est refuse par TikTok (verifie), celui de la page marche.
 async function videoLink(v, net) {
-  if (!v.viaPage) return { link: v.light ? v.h : v.play, ck: COOKIE, ua: UA };
+  if (!v.viaPage) return { link: v.light && !ORIGIN ? v.h : v.play, ck: COOKIE, ua: UA };
   const { it, ck } = await pageItem(v, net);
   const link = v.light ? pickLight(it.video) : (pick(it.video) || { play: it.video.playAddr }).play;
   if (!link) throw v.light ? new Error("plus de version legere") : dead(v, "sans lien");
@@ -722,6 +724,32 @@ async function settle(slot, v, ip, res) {
   return slots[slot];
 }
 let reprises = 0; // telechargements repris apres une coupure (diagnostic)
+// Coupe-circuit. Le 30/12 de 9 h 03 a 10 h 39, TikTok n'a plus rien repondu : chaque joueur reessayait, 4 fois plus de demandes, et ca n'est
+// revenu qu'une fois presque tout le monde parti. Maintenant : presque aucune video ne passe pendant 1 min -> plus rien n'est demande a TikTok
+// (videos deja en memoire servies), un seul essai toutes les 15 s, et la page d'accueil repond 503 : les serveurs de secours demarrent et
+// l'hote de chaque salle y passe tout seul. 3 essais reussis de suite : tout repart.
+const tk = { min: 12, ids: 5, win: 60000, probe: 15000, oks: 3, down: 0, row: 0, seen: [], timer: null, pannes: 0, ok: 0, ko: 0 };
+function tkSeen(v, good) { // bilan d'un telechargement ; good : TikTok a repondu (meme un refus)
+  if (v.conv || ORIGIN) return;
+  tk[good ? "ok" : "ko"]++;
+  if (tk.down) return;
+  const now = Date.now(); tk.seen.push({ t: now, id: v.id, good, v });
+  while (tk.seen.length && now - tk.seen[0].t > tk.win) tk.seen.shift();
+  const bad = tk.seen.filter((x) => !x.good);
+  if (good || bad.length < tk.min || bad.length < 0.95 * tk.seen.length || new Set(bad.map((x) => x.id)).size < tk.ids) return;
+  tk.down = now; tk.row = 0; tk.pannes++; console.error("coupe-circuit : TikTok ne repond plus (" + bad.length + " echecs)");
+  const tries = bad.map((x) => x.v).filter((x) => !x.viaPage).slice(-10); let n = 0;
+  tk.timer = setInterval(async () => {
+    const x = tries.length ? tries[n++ % tries.length] : null, ac = new AbortController(), t = setTimeout(() => ac.abort(), Math.min(tune.mute, tk.probe * 0.9));
+    try {
+      const a = await axios.get(x ? (x.light ? x.h : x.play) : "https://www.tiktok.com/robots.txt", { responseType: "stream", signal: ac.signal, httpsAgent: freshAgent, validateStatus: () => true, headers: { "user-agent": UA, cookie: x ? COOKIE : "", referer: "https://www.tiktok.com/", range: "bytes=0-1023" } });
+      a.data.destroy(); tk.row++;
+    } catch { tk.row = 0; } finally { clearTimeout(t); }
+    if (tk.row < tk.oks || !tk.down) return;
+    clearInterval(tk.timer); console.error("coupe-circuit : TikTok repond de nouveau, panne de " + Math.round((Date.now() - tk.down) / 60000) + " min");
+    tk.down = 0; tk.seen = [];
+  }, tk.probe); tk.timer.unref();
+}
 // Une video = un seul telechargement pour tous. Il s'arrete a la fin de la partie visible (cutAt) et reprend ou il en etait si TikTok coupe
 // ou se tait ; avant le 24/12, la coupure touchait tous les joueurs qui la regardaient, et chacun relancait sa propre demande.
 function getVideo(slot, v) {
@@ -785,9 +813,12 @@ function getVideo(slot, v) {
     entry.loading = true;
     for (let n = 0, since = Date.now(), again = false; !entry.size || entry.got < stop(); again = true) {
       const from = entry.got;
-      try { await part(again); } catch (e) {
+      try { await part(again); tkSeen(v, true); } catch (e) {
         if (entry.got > from) { n = 0; since = Date.now(); }
-        if (isDead(v) || (n && !e.code) || Date.now() - since > 1.5 * tune.mute) { fail(e.message); break; }
+        const mute = !entry.got && (e.message === "TikTok muet" || !!e.code); // refus, video retiree... : TikTok repond
+        if (!mute) tkSeen(v, true);
+        if (tk.down && !entry.got) { tkSeen(v, false); fail("TikTok muet"); break; }
+        if (isDead(v) || (n && !e.code) || Date.now() - since > 1.5 * tune.mute) { if (mute) tkSeen(v, false); fail(e.message, mute); break; }
         if (entry.got) reprises++; else src = null; // rien recu : une republication relit sa page, pour un lien neuf
         await sleep(Math.min(500 * 2 ** n++, 4000));
       }
@@ -795,8 +826,10 @@ function getVideo(slot, v) {
     entry.loading = false;
   }
   entry.rest = () => { if (entry.goal < entry.size) { entry.goal = entry.size; if (!entry.loading) load(); } }; // un joueur a besoin de la suite
-  function fail(msg) {
-    if (v.light) { lightStats.ratees++; if (lightBad.size >= 5000) lightBad.clear(); lightBad.add(v.id); }
+  function fail(msg, mute) {
+    entry.mute = !!mute || (tk.down > 0 && !entry.got); // TikTok muet : la version legere n'y est pour rien
+    if (v.light && entry.mute) lightStats.ratees++;
+    else if (v.light) { lightStats.ratees++; if (lightBad.size >= 5000) lightBad.clear(); lightBad.add(v.id); }
     else { if (failedAt.size >= 5000) failedAt.clear(); failedAt.set(v.id, Date.now()); }
     console.error(v.light ? "legere" : "video", slot, String(msg).slice(0, 120));
     entry.failed = true; if (vcache.get(slot) === entry) dropVideo(slot); // le prochain essai retelechargera
@@ -905,6 +938,11 @@ async function video(slot, req, res, light) {
   if (!v) { res.writeHead(404); return res.end(); }
   touch(slot); // numero en cours d'utilisation : recycle en dernier
   if (isDead(v) && !(v = replaceDead(slot, v))) { res.writeHead(404); return res.end(); } // rien a mettre a la place, et TikTok n'est plus redemande
+  if (tk.down) { // coupe-circuit : seulement ce qui est deja ici
+    const j = v.conv && jobs.get(v.id), have = (k) => { const e = vcache.get(k); return e && !e.failed && e.got > 0; };
+    if (v.conv ? !(j && j.state === "ok") : !have(slot) && !(light && have("h" + slot))) { res.writeHead(502); return res.end(); }
+    if (light && !have("h" + slot)) light = false;
+  }
   if (v.conv) v = await settle(slot, v, clientIp(req), res);
   if (light && (v.conv || !v.h || lightBad.has(v.id))) { light = false; lightStats.sans++; }
   const key = light ? "h" + slot : slot; if (light) { v = { ...v, light: true, play: "h265:" + v.id }; lightStats.envois++; }
@@ -914,28 +952,87 @@ async function video(slot, req, res, light) {
   // Joueur parti pendant l'attente de TikTok : son depart est deja passe, l'envoi l'attendrait pour toujours en gardant la video
   // en memoire (108 envois fantomes pour 8 connexions le matin du 15/12).
   if (res.destroyed) return;
-  if (ready) {
-    const size = entry.size;
-    const h = { "content-type": "video/mp4", "accept-ranges": "bytes" };
-    const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || "");
-    let start = 0, end = size - 1;
-    if (m && (m[1] || m[2])) {
-      start = m[1] ? +m[1] : Math.max(0, size - +m[2]); // "bytes=-N" = N derniers octets
-      end = m[1] && m[2] ? Math.min(+m[2], size - 1) : size - 1;
-      if (start >= size || start > end) { res.writeHead(416, { "content-range": `bytes */${size}` }); return res.end(); }
-      h["content-range"] = `bytes ${start}-${end}/${size}`;
-      h["content-length"] = end - start + 1; res.writeHead(206, h);
-    } else { h["content-length"] = size; res.writeHead(200, h); }
-    if (req.method === "HEAD") return res.end(); // sans ca, l'arret a 42 s faisait attendre la reponse 60 s
-    if (await sendRange(entry, res, start, end)) markPlayed(v.id); // notee vue seulement si elle est bien partie (avant : des la demande, meme en cas d'echec)
-    else res.destroy(); // coupure TikTok en route : le lecteur reessaiera
-    return;
-  }
+  if (ready) return answer(entry, req, res, () => markPlayed(v.id));
+  if (entry.mute) { res.writeHead(502); return res.end(); } // 2 x 10 s de silence : demander aussi la version normale doublerait la charge, le joueur reessaie
   if (light) return video(slot, req, res, true); // version legere en echec (lightBad) : la normale ; video supprimee : sa remplacante
   // Morte chez TikTok, ou conversion ratee : meme demande, avec une autre video de sa liste, la meme pour tous. Sinon le joueur reessaiera.
   const now = slots[slot];
   if (isDead(v) || (v.conv && ((now && now.id !== v.id) || replaceDead(slot, v)))) return video(slot, req, res);
   res.writeHead(v.conv ? 404 : 502); res.end(); // jamais une page d'erreur a la place d'une video (#4)
+}
+// Envoie la video, entiere ou le morceau demande ; sent : appelee si tout est parti
+async function answer(entry, req, res, sent) {
+  const size = entry.size;
+  const h = { "content-type": "video/mp4", "accept-ranges": "bytes" };
+  const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || "");
+  let start = 0, end = size - 1;
+  if (m && (m[1] || m[2])) {
+    start = m[1] ? +m[1] : Math.max(0, size - +m[2]); // "bytes=-N" = N derniers octets
+    end = m[1] && m[2] ? Math.min(+m[2], size - 1) : size - 1;
+    if (start >= size || start > end) { res.writeHead(416, { "content-range": `bytes */${size}` }); return res.end(); }
+    h["content-range"] = `bytes ${start}-${end}/${size}`;
+    h["content-length"] = end - start + 1; res.writeHead(206, h);
+  } else { h["content-length"] = size; res.writeHead(200, h); }
+  if (req.method === "HEAD") return res.end(); // sans ca, l'arret a 42 s faisait attendre la reponse 60 s
+  if (await sendRange(entry, res, start, end)) sent(); // notee vue seulement si elle est bien partie (avant : des la demande, meme en cas d'echec)
+  else res.destroy(); // coupure TikTok en route : le lecteur reessaiera
+}
+
+// ---------- relais ----------
+// Chez nous : une video demandee est redirigee (302) vers le relais s'il repond, sinon servie ici comme avant. "i" (numero TikTok) change
+// avec la video : les numeros /v/N sont recycles, le relais ne doit jamais servir l'ancienne.
+let relayOk = false, relayMiss = 0; const relayStats = { renvois: 0 };
+async function relayPing() {
+  const a = await axios.get(RELAY + "/", { timeout: 5000, validateStatus: () => true }).catch(() => null);
+  if (a && a.status === 200 && String(a.data).startsWith("WhoLiked relais OK")) { if (!relayOk) console.log("relais : joignable"); relayOk = true; relayMiss = 0; }
+  else if (++relayMiss >= 2 && relayOk) { relayOk = false; console.error("relais : muet, videos servies ici"); }
+}
+if (RELAY && require.main === module) { relayPing(); setInterval(relayPing, 15000).unref(); }
+function toRelay(kind, slot, req, res) {
+  const v = slots[slot]; if (!relayOk || tk.down || !v || isDead(v) || /[?&]direct\b/.test(req.url)) return false;
+  touch(slot); relayStats.renvois++;
+  const k = kind === "h" && !v.conv && v.h && !lightBad.has(v.id) ? "h" : "v"; // pas de version legere : la meme pour tous, prise une seule fois
+  res.writeHead(302, { location: `${RELAY}/${k}/${slot}?i=${encodeURIComponent(v.id)}`, "cache-control": "no-store" }); res.end(); return true;
+}
+// Sur le relais : meme telechargement partage que chez nous (envoi des les premiers octets, arret a 42 s), mais la source est notre serveur.
+async function relay(kind, arg, req, res) {
+  const i = new URL(req.url, "http://x").searchParams.get("i") || "";
+  if (!kind) { res.writeHead(200, { "content-type": "text/plain" }); return res.end("WhoLiked relais OK\nVER:" + VER + "\n"); }
+  if ((kind !== "v" && kind !== "h") || !/^\d{1,5}$/.test(arg || "") || !/^\d{1,25}$/.test(i)) { res.writeHead(404); return res.end(); }
+  if (tooMany(req, "v")) { res.writeHead(429, { "retry-after": "30" }); return res.end(); }
+  res.setTimeout(90000, () => res.destroy());
+  const key = `${kind}${arg}-${i}`, from = `${ORIGIN}/${kind}/${arg}?direct&i=${i}`, back = () => { res.writeHead(302, { location: from, "cache-control": "no-store" }); res.end(); };
+  if (!vcache.has(key) && process.memoryUsage().arrayBuffers > MEM_VIDEOS_MAX) return back();
+  const entry = getVideo(key, { id: key, play: from, light: true }), ready = await entry.ready;
+  if (res.destroyed) return;
+  return ready ? answer(entry, req, res, () => {}) : back(); // le relais n'y arrive pas : le joueur revient chez nous
+}
+// Essai de redirection, avant de louer un relais : 1 adresse sur 4 recoit l'essai H.265 du lobby (/h/warm) par une redirection vers une copie du
+// clip hebergee ailleurs (fichier essai.mp4 du depot GitHub, servi par jsDelivr). Le monde demande ensuite /h/N si l'essai a marche, /v/N sinon :
+// on compare aux 3 autres quarts. Sans le fichier, ou s'il est different, rien n'est redirige.
+const ESSAI = process.env.ESSAI_URL || "https://cdn.jsdelivr.net/gh/laclementine/wholiked-server@main/essai.mp4";
+const essai = { ok: false, wait: new Map(), faits: new Set(), n: {} };
+async function essaiPing() {
+  const a = await axios.get(ESSAI, { timeout: 10000, responseType: "arraybuffer", validateStatus: () => true }).catch(() => null);
+  essai.ok = !!a && a.status === 200 && /^video\/mp4/.test(a.headers["content-type"] || "") && WARMH.equals(Buffer.from(a.data));
+}
+if (require.main === module && !ORIGIN) { essaiPing(); setInterval(essaiPing, 30 * 60000).unref(); }
+function essaiWarm(req, res) { // true : redirige
+  const ip = clientIp(req), now = Date.now(), k = clientKind(req.headers["user-agent"]), old = essai.wait.get(ip);
+  if (!essai.ok || (k !== "navig" && k !== "lecteur") || essai.faits.has(ip)) return false; // une seule fois par joueur : si ca rate, son 2e essai doit marcher
+  const redir = crypto.createHash("md5").update(ip).digest()[0] % 4 === 0;
+  // PC : le resolveur de liens (navig) passe toujours avant le lecteur ; un lecteur seul = Quest ou telephone
+  if (!old || now - old.t > 60000) essai.wait.set(ip, { t: now, pc: k === "navig", redir });
+  if (essai.wait.size > 5000) for (const [a, e] of essai.wait) if (now - e.t > 3600000) essai.wait.delete(a);
+  if (redir) { res.writeHead(302, { location: ESSAI, "cache-control": "no-store" }); res.end(); }
+  return redir;
+}
+function essaiSeen(req, kind) { // 1re video de jeu apres l'essai
+  if (!essai.wait.size) return;
+  const ip = clientIp(req), e = essai.wait.get(ip); if (!e) return;
+  essai.wait.delete(ip); if (Date.now() - e.t > 3600000) return;
+  if (essai.faits.size >= 50000) essai.faits.clear(); essai.faits.add(ip);
+  const c = (essai.n[(e.redir ? "redirige" : "temoin") + (e.pc ? "PC" : "Quest")] ||= [0, 0]); c[1]++; if (kind === "h") c[0]++;
 }
 
 // pseudo demande, meme si le joueur a abime le lien dans VRChat : /u/x, /x, /u//x, /u/@x, /u/x/ -> "x" ; sinon null
@@ -1032,6 +1129,7 @@ const server = http.createServer(async (req, res) => {
   const [, kind, arg] = path.split("/"), isV = kind === "v" || kind === "h";
   console.log(new Date().toISOString(), req.method, isV && arg !== "warm" ? "v" : kind, kind === "a" ? "(annonce)" : arg); // jamais le code ; /h compte comme /v (la mise a jour automatique y estime les joueurs)
   countReq(req, kind);
+  if (ORIGIN) return relay(kind, arg, req, res).catch((e) => { console.error(e.message); if (res.headersSent) res.destroy(); else { res.writeHead(502); res.end(); } });
   if (kind === "a") {
     if (tooMany(req, "autre")) { res.writeHead(429, { "retry-after": "30" }); return res.end(); }
     let raw; try { raw = decodeURIComponent(req.url.slice(3)); } catch { raw = ""; } // "?" fait partie du texte
@@ -1061,10 +1159,11 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
       return res.end(await userOnce(pseudo));
     }
-    if (isV && /^\d+$/.test(arg) && +arg < SLOTS) return await video(+arg, req, res, kind === "h");
-    if (kind === "h" && arg === "warm") return sendWarm(req, res, WARMH); // deux morceaux : un ancien serveur prendrait /warmh pour un pseudo
+    if (isV && /^\d+$/.test(arg) && +arg < SLOTS) { essaiSeen(req, kind); if (toRelay(kind, +arg, req, res)) return; return await video(+arg, req, res, kind === "h"); }
+    if (kind === "h" && arg === "warm") return essaiWarm(req, res) || sendWarm(req, res, WARMH); // deux morceaux : un ancien serveur prendrait /warmh pour un pseudo
     if (kind === "state") return sendState(req, res);
     if (kind === "warm") return sendWarm(req, res, WARM);
+    if (tk.down && (!kind || kind === "ping")) { res.writeHead(503, { "content-type": "text/plain", "retry-after": "30" }); return res.end("TikTok ne repond plus\n"); }
     res.writeHead(200, { "content-type": "text/plain" }); res.end("WhoLiked server OK\n" + BOOT + "\nVER:" + VER + "\nMEM:" + memState + " " + playedAt.size + "\n" + diag.join("\n") + "\n" + (annLine() && annLine() + "\n")); // BOOT change a chaque redemarrage -> le monde recharge les joueurs
   } catch (e) {
     console.error(e.message);
@@ -1164,12 +1263,26 @@ function diagLine() {
   const reqs = Object.entries(reqCount).sort((a, b) => b[1] - a[1]).map(([k, n]) => k + "=" + n).join(" ");
   reqCount = {};
   const age = slotAge === Infinity ? "-" : Math.min(9999, Math.round(slotAge / 60000)) + "min"; slotAge = Infinity;
-  server.getConnections((err, socks) => console.log(
+  const essais = Object.entries(essai.n).map(([k, [a, b]]) => ` ${k}:${a}/${b}`).join("") || " -", tik = `tiktok=${tk.ok}ok/${tk.ko}muets${tk.down ? "/PANNE" : ""} pannes=${tk.pannes}`; tk.ok = tk.ko = 0;
+  server.getConnections((err, socks) => keepDiag(
     `diag rss=${MO(m.rss)} tas=${MO(m.heapUsed)}/${MO(m.heapTotal)} hors-tas=${MO(m.external)} buffers=${MO(m.arrayBuffers)}` +
     ` | listes=${lists.size} videos=${items} ~${MO(chars * 2)}Mo lectures=${reading} fond=${bgActive}+${bgQueue.length}attente signeur=${signStats.neufs}neufs/${signStats.relances}relances vides=${signStats.vides} rythme=${Math.floor(tokens)}/${BURST} frein=${Object.keys(brake).filter((k) => brake[k].wait).join("") || "-"} profils=${profiles.size}` +
     ` | cache=${vcache.size}v/${MO(vbytes)}Mo envois=${streaming.size} retenues=${heldN}v/${MO(held)}Mo reprises=${reprises}` +
     ` | conv images=${convStats.images} lourdes=${convStats.lourde} ratees=${convStats.ratees} remplacees=${convStats.remplacees} mortes=${convStats.mortes} legeres=${lightStats.envois}/${lightStats.sans}sans/${lightStats.ratees}ratees attente=${convWait.images}+${convWait.lourde} debit=${(dlRate / 1e6).toFixed(1)}Mo/s lenteur=${convSlow.toFixed(2)} numeros=${age}` +
-    ` | sockets=${err ? "?" : socks} vues=${playedAt.size} | req/min ${reqs || "-"}`));
+    ` | sockets=${err ? "?" : socks} vues=${playedAt.size} | ${tik} relais=${relayOk ? relayStats.renvois : "-"} essai=${essai.ok ? "actif" : "-"}${essais} | req/min ${reqs || "-"}`));
+}
+// Aux heures pleines, le journal du systeme ne garde qu'un jour : la ligne diag va aussi dans un fichier par jour, garde 30 jours (~1,5 Mo chacun).
+const DIAG_DIR = PLAYED_FILE.slice(0, PLAYED_FILE.lastIndexOf("/")) + "/chiffres", DIAG_DAYS = 30; let diagDay = "";
+function keepDiag(line) {
+  console.log(line);
+  const now = new Date().toISOString(), day = now.slice(0, 10);
+  try {
+    if (day !== diagDay) {
+      fs.mkdirSync(DIAG_DIR, { recursive: true }); diagDay = day;
+      for (const f of fs.readdirSync(DIAG_DIR).filter((f) => /^\d{4}-\d\d-\d\d\.txt$/.test(f)).sort().slice(0, -DIAG_DAYS)) fs.unlinkSync(DIAG_DIR + "/" + f);
+    }
+    fs.appendFile(`${DIAG_DIR}/${day}.txt`, now.slice(11, 16) + " " + line + "\n", () => {}); // disque plein : tant pis pour les chiffres
+  } catch {}
 }
 if (require.main === module) setInterval(diagLine, 60000).unref();
 
@@ -1178,4 +1291,4 @@ if (require.main === module) {
   diag.push(new Date().toISOString().slice(11, 19) + " demarrage v" + VER + " : " + msg);
   server.listen(PORT, () => console.log("WhoLiked server on :" + PORT + " (" + msg + ")"));
 }
-module.exports = { announce, annLine, turn, saveRelay, loadRelay, brake, boot: () => BOOT, profiles, pick, holdAt, take, slotOf, slotUse, failedAt, jobs, convStats, convert, convOk, listItem, convReady, convClean, convTune, syncPeer, PEERS, fetchList, bgNow: () => [bgActive, bgQueue.length], solveWaf, fetchPage, signWindow, signStats, profile, playedAt, markPlayed, savePlayed, loadSeed, keepList, lists, slots, vcache, server, diagLine, keyPiece, KEYS, K_START, K_END };
+module.exports = { tk, essai, essaiPing, relayPing, relayState: (x) => (relayOk = x ?? relayOk), announce, annLine, turn, saveRelay, loadRelay, brake, boot: () => BOOT, profiles, pick, holdAt, take, slotOf, slotUse, failedAt, jobs, convStats, convert, convOk, listItem, convReady, convClean, convTune, syncPeer, PEERS, fetchList, bgNow: () => [bgActive, bgQueue.length], solveWaf, fetchPage, signWindow, signStats, profile, playedAt, markPlayed, savePlayed, loadSeed, keepList, lists, slots, vcache, server, diagLine, keyPiece, KEYS, K_START, K_END };
